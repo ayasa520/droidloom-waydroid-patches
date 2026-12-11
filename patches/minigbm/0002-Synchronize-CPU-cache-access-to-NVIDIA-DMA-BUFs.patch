@@ -1,0 +1,138 @@
+From bee7c4a63ee9d2ccc11f5b5617ff68eed4647f71 Mon Sep 17 00:00:00 2001
+From: Rikka <ayasa0520@gmail.com>
+Date: Fri, 11 Dec 2026 20:45:07 +0800
+Subject: [PATCH 2/3] Synchronize CPU cache access to NVIDIA DMA-BUFs
+
+---
+ gbm_mesa_driver/gbm_nvidia.c | 78 ++++++++++++++++++++++++++++++++++++
+ 1 file changed, 78 insertions(+)
+
+diff --git a/gbm_mesa_driver/gbm_nvidia.c b/gbm_mesa_driver/gbm_nvidia.c
+index 2fa4c3b..4e026fa 100644
+--- a/gbm_mesa_driver/gbm_nvidia.c
++++ b/gbm_mesa_driver/gbm_nvidia.c
+@@ -5,6 +5,7 @@
+ #endif
+ #include <errno.h>
+ #include <fcntl.h>
++#include <pthread.h>
+ #include <stdbool.h>
+ #include <stdint.h>
+ #include <stdio.h>
+@@ -18,6 +19,10 @@
+ #include <linux/dma-buf.h>
+ #include <linux/dma-heap.h>
+ 
++#if defined(__x86_64__) || defined(__i386__)
++#include <cpuid.h>
++#endif
++
+ #include "gbm_mesa_wrapper.h"
+ 
+ #ifdef __ANDROID__
+@@ -90,6 +95,8 @@ static void close_device(struct gbm_device *device)
+     free(device);
+ }
+ 
++static void flush_cpu_cache_range(const void *addr, size_t size);
++
+ static int allocate_linear_dma_heap(struct alloc_args *args)
+ {
+     uint32_t bpp = pixel_bytes(args->drm_format);
+@@ -107,6 +114,19 @@ static int allocate_linear_dma_heap(struct alloc_args *args)
+     if (ioctl(args->gbm->heap, DMA_HEAP_IOCTL_ALLOC, &alloc) == -1)
+         return -errno;
+ 
++#if defined(__x86_64__) || defined(__i386__)
++    /* The heap zeros its pages on the CPU. Write those cache lines back before
++     * the first GPU access, even when Android never maps the buffer. */
++    void *addr = mmap(NULL, alloc.len, PROT_READ, MAP_SHARED, alloc.fd, 0);
++    if (addr == MAP_FAILED) {
++        int error = errno;
++        close(alloc.fd);
++        return -error;
++    }
++    flush_cpu_cache_range(addr, alloc.len);
++    munmap(addr, alloc.len);
++#endif
++
+     args->out_fd = alloc.fd;
+     args->out_stride = (uint32_t)pitch;
+     args->out_map_stride = (uint32_t)pitch;
+@@ -163,6 +183,62 @@ static int sync_cpu(int fd, uint64_t flags)
+     return ret;
+ }
+ 
++#if defined(__x86_64__) || defined(__i386__)
++/*
++ * NVIDIA's proprietary driver imports /dev/dma_heap/system DMA-BUFs as
++ * non-snooped (PCIe no-snoop) system memory, while Linux's DMA_BUF_IOCTL_SYNC
++ * on x86 is a no-op because dma_is_coherent is true. Without an explicit CPU
++ * cache flush/invalidate around mmap access, dirty 64-byte CPU cache lines
++ * stay hidden from the GPU (producing 64B horizontal holes and stale shadow
++ * streaks on CPU-rendered Android surfaces such as PermissionController), and
++ * GPU writes can be shadowed by stale CPU cache lines on readback.
++ */
++static size_t cpu_clflush_size = 0;
++static bool cpu_has_clflushopt = false;
++static pthread_once_t cpu_cache_once = PTHREAD_ONCE_INIT;
++
++static void detect_x86_cache(void)
++{
++    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
++    size_t line_size = 64;
++    if (__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
++        size_t reported = ((ebx >> 8) & 0xffu) * 8u;
++        if (reported >= 32 && reported <= 256 && (reported & (reported - 1)) == 0)
++            line_size = reported;
++    }
++    if (__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) {
++        cpu_has_clflushopt = (ebx & (1u << 23)) != 0;
++    }
++    cpu_clflush_size = line_size;
++}
++
++static void flush_cpu_cache_range(const void *addr, size_t size)
++{
++    if (!addr || size == 0)
++        return;
++    pthread_once(&cpu_cache_once, detect_x86_cache);
++    const uintptr_t step = cpu_clflush_size ? cpu_clflush_size : 64u;
++    uintptr_t start = (uintptr_t)addr & ~(step - 1u);
++    uintptr_t end = (uintptr_t)addr + size;
++
++    __asm__ volatile("mfence" ::: "memory");
++    if (cpu_has_clflushopt) {
++        for (uintptr_t p = start; p < end; p += step)
++            __asm__ volatile(".byte 0x66; clflush (%0)" :: "r"(p) : "memory");
++    } else {
++        for (uintptr_t p = start; p < end; p += step)
++            __asm__ volatile("clflush (%0)" :: "r"(p) : "memory");
++    }
++    __asm__ volatile("mfence" ::: "memory");
++}
++#else
++static void flush_cpu_cache_range(const void *addr, size_t size)
++{
++    (void)addr;
++    (void)size;
++}
++#endif
++
+ static void map_buffer(struct gbm_bo *bo, int w, int h, void **addr, void **map_data)
+ {
+     (void)w;
+@@ -176,11 +252,13 @@ static void map_buffer(struct gbm_bo *bo, int w, int h, void **addr, void **map_
+         *addr = MAP_FAILED;
+         return;
+     }
++    flush_cpu_cache_range(*addr, bo->size);
+     *map_data = *addr;
+ }
+ 
+ static void unmap_buffer(struct gbm_bo *bo, void *addr)
+ {
++    flush_cpu_cache_range(addr, bo->size);
+     sync_cpu(bo->fd, DMA_BUF_SYNC_END);
+     munmap(addr, bo->size);
+ }

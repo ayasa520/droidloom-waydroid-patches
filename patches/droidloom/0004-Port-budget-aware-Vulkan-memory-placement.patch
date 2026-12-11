@@ -1,0 +1,447 @@
+From 0a0e0c5634bd88bdaf9755ff28ff191a90ce327f Mon Sep 17 00:00:00 2001
+From: Rikka <ayasa0520@gmail.com>
+Date: Fri, 11 Dec 2026 20:44:41 +0800
+Subject: [PATCH 4/5] Port budget-aware Vulkan memory placement
+
+---
+ .../droidloom-gpu-server/src/compressed.rs    | 152 +++++++++++++++++-
+ runtime/droidloom-gpu-server/src/manual.rs    |  59 ++++++-
+ runtime/droidloom-gpu-server/src/rt.rs        |  27 +++-
+ runtime/droidloom-gpu-server/src/shadow.rs    |  16 +-
+ 4 files changed, 241 insertions(+), 13 deletions(-)
+
+diff --git a/runtime/droidloom-gpu-server/src/compressed.rs b/runtime/droidloom-gpu-server/src/compressed.rs
+index 878f63d..27c7d0a 100644
+--- a/runtime/droidloom-gpu-server/src/compressed.rs
++++ b/runtime/droidloom-gpu-server/src/compressed.rs
+@@ -333,17 +333,117 @@ pub unsafe fn h_vkGetDeviceImageMemoryRequirements(s: &mut Server, record: *mut
+         let requirements: *mut VkMemoryRequirements2 = rt::at(record, (*f).pMemoryRequirements);
+         link_chain(record, (&raw mut (*requirements).pNext).cast());
+         let image = (*info).pCreateInfo.cast_mut();
++        let max_dim = (*image).extent.width.max((*image).extent.height);
++        let is_compressed = format((*image).format).is_some();
+         let mut formats = Vec::new();
+         if let Some(emulated) = format((*image).format) {
+             rewrite_image(image, &emulated, &mut formats);
+         }
+-        (s.fns.vkGetDeviceImageMemoryRequirements)(s.h((*f).device) as usize, info, requirements);
++        let device = s.h((*f).device) as usize;
++        (s.fns.vkGetDeviceImageMemoryRequirements)(device, info, requirements);
++        if is_compressed {
++            place_decoded_texture(s, device, None, max_dim, &mut (*requirements).memoryRequirements);
++        }
+         rt::next(record)
+     }
+ }
+ 
++/// Whether a decoded ASTC/ETC2 texture should be placed in GPU-mapped system
++/// memory rather than `DEVICE_LOCAL` VRAM to keep active render targets and
++/// hot smaller textures resident.
++fn should_spill_decoded_texture(
++    vram_total: u64,
++    budget: u64,
++    usage: u64,
++    decoded_vram_bytes: u64,
++    max_dim: u32,
++    req_size: u64,
++) -> bool {
++    const MIB: u64 = 1024 * 1024;
++    const GIB: u64 = 1024 * MIB;
++    if vram_total == 0 || budget == 0 {
++        return max_dim >= 4096;
++    }
++    let render_reserve = (vram_total / 3).max(2 * GIB).min(budget / 2);
++    let effective_usage = usage.max(decoded_vram_bytes);
++    let headroom = budget.saturating_sub(effective_usage);
++    // 4K+ decoded ASTC/ETC2 textures expand 4-16x (~85 MiB each). Only place
++    // them in VRAM on >=12 GiB cards with ample headroom above render targets.
++    if max_dim >= 4096 {
++        return !(vram_total >= 12 * GIB && headroom >= render_reserve.saturating_add(req_size).saturating_add(2 * GIB));
++    }
++    // Under VRAM pressure, spill excess medium textures (>=1K or >=4 MiB)
++    // before render targets get evicted across PCIe.
++    if max_dim >= 1024 || req_size >= 4 * MIB {
++        return headroom < render_reserve.saturating_add(req_size);
++    }
++    false
++}
++
++/// Restrict `requirements` to non-`DEVICE_LOCAL` system memory types so the
++/// GPU streams large decoded textures over PCIe without evicting render targets.
++fn select_texture_heap(s: &Server, requirements: &mut VkMemoryRequirements) {
++    let count = s.memory_type_count as usize;
++    let other = (0..count)
++        .filter(|&idx| s.memory_types[idx] & DEVICE_LOCAL == 0)
++        .fold(0u32, |bits, idx| bits | (1u32 << idx));
++    if requirements.memoryTypeBits & other != 0 {
++        requirements.memoryTypeBits &= other;
++    }
++}
++
++/// Decide and remember whether decoded compressed image `image` belongs in
++/// VRAM or GPU-accessible system memory.
++pub(super) unsafe fn place_decoded_texture(
++    s: &mut Server,
++    device: usize,
++    image: Option<VkImage>,
++    max_dim: u32,
++    requirements: &mut VkMemoryRequirements,
++) {
++    if let Some(img) = image
++        && let Some(c) = s.compressed.get(&img)
++        && let Some(placement) = c.placement
++    {
++        if matches!(placement, TexturePlacement::SysMem(_)) {
++            select_texture_heap(s, requirements);
++        }
++        return;
++    }
++    let (vram_total, budget, usage) = unsafe { crate::manual::vram_headroom(s, device) };
++    let spill = should_spill_decoded_texture(
++        vram_total,
++        budget,
++        usage,
++        s.decoded_vram_bytes,
++        max_dim,
++        requirements.size,
++    );
++    if let Some(img) = image
++        && let Some(c) = s.compressed.get_mut(&img)
++    {
++        let bytes = requirements.size;
++        if spill {
++            c.placement = Some(TexturePlacement::SysMem(bytes));
++            s.decoded_sysmem_bytes = s.decoded_sysmem_bytes.saturating_add(bytes);
++        } else {
++            c.placement = Some(TexturePlacement::Vram(bytes));
++            s.decoded_vram_bytes = s.decoded_vram_bytes.saturating_add(bytes);
++        }
++    }
++    if spill {
++        select_texture_heap(s, requirements);
++    }
++}
++
+ // ---------------------------------------------------------------- images
+ 
++#[derive(Clone, Copy)]
++enum TexturePlacement {
++    Vram(u64),
++    SysMem(u64),
++}
++
+ /// A compressed image's blocks, either sub-allocated from a system-memory
+ /// slab pool or (for very large textures) backed by its own system-memory buffer.
+ enum BlockAlloc {
+@@ -353,6 +453,8 @@ enum BlockAlloc {
+ 
+ /// A compressed image's blocks.
+ pub struct Compressed {
++    pub(super) max_dim: u32,
++    placement: Option<TexturePlacement>,
+     device: VkDevice,
+     format: Format,
+     /// The application's usage, which its views keep.
+@@ -420,7 +522,20 @@ pub unsafe fn create(s: &mut Server, device: VkDevice, info: *mut VkImageCreateI
+             }
+             level.texels = buffer_view(&s.fns, device, buffer, element, level.offset, blocks * u64::from(emulated.bytes));
+         }
+-        s.compressed.insert(image, Compressed { device, format: emulated, usage, layers, buffer, alloc, levels });
++        s.compressed.insert(
++            image,
++            Compressed {
++                max_dim: width.max(height),
++                placement: None,
++                device,
++                format: emulated,
++                usage,
++                layers,
++                buffer,
++                alloc,
++                levels,
++            },
++        );
+         image
+     }
+ }
+@@ -429,6 +544,11 @@ pub unsafe fn create(s: &mut Server, device: VkDevice, info: *mut VkImageCreateI
+ pub unsafe fn destroy(s: &mut Server, image: VkImage) {
+     unsafe {
+         let Some(c) = s.compressed.remove(&image) else { return };
++        match c.placement {
++            Some(TexturePlacement::Vram(bytes)) => s.decoded_vram_bytes = s.decoded_vram_bytes.saturating_sub(bytes),
++            Some(TexturePlacement::SysMem(bytes)) => s.decoded_sysmem_bytes = s.decoded_sysmem_bytes.saturating_sub(bytes),
++            None => {}
++        }
+         for level in &c.levels {
+             (s.fns.vkDestroyBufferView)(c.device, level.texels, core::ptr::null());
+             if level.storage != 0 {
+@@ -580,6 +700,7 @@ pub unsafe fn h_vkDestroyDevice(s: &mut Server, record: *mut u8) -> *mut u8 {
+     unsafe {
+         let f = record.add(8).cast::<frame::vkDestroyDevice>();
+         let device = s.h((*f).device) as usize;
++        s.device_physical.remove(&device);
+         if let Some(d) = s.decoders.remove(&device) {
+             let fns = &s.fns;
+             for slab in d.slabs {
+@@ -1399,7 +1520,7 @@ pub unsafe fn h_vkCmdCopyImage2(s: &mut Server, record: *mut u8) -> *mut u8 {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{free_list_alloc, free_list_release};
++    use super::{free_list_alloc, free_list_release, should_spill_decoded_texture};
+ 
+     #[test]
+     fn slab_free_list_coalesces_adjacent_ranges() {
+@@ -1417,5 +1538,30 @@ mod tests {
+         free_list_release(&mut free, b, 512);
+         assert_eq!(free, vec![(0, 1024)]);
+     }
++
++    #[test]
++    fn budget_aware_texture_spill_policy() {
++        const MIB: u64 = 1024 * 1024;
++        const GIB: u64 = 1024 * MIB;
++
++        // 8 GiB RTX 4060 Laptop with 5.5 GiB free budget:
++        // 4K decoded textures always spill to sysmem; 2K/1K stay in VRAM until
++        // headroom reaches render_reserve (~2.7 GiB), then gracefully spill.
++        let vram8 = 8 * GIB;
++        let budget8 = 5632 * MIB;
++        assert!(should_spill_decoded_texture(vram8, budget8, 0, 0, 4096, 86 * MIB));
++        assert!(!should_spill_decoded_texture(vram8, budget8, 0, 0, 2048, 22 * MIB));
++        assert!(!should_spill_decoded_texture(vram8, budget8, 0, 2000 * MIB, 1024, 6 * MIB));
++        assert!(should_spill_decoded_texture(vram8, budget8, 0, 3000 * MIB, 2048, 22 * MIB));
++        // Tiny textures always remain in VRAM even under pressure.
++        assert!(!should_spill_decoded_texture(vram8, budget8, 0, 3500 * MIB, 512, 1 * MIB));
++
++        // 16 GiB GPU with 14 GiB budget keeps 4K decoded textures in VRAM while
++        // ample headroom exists, then spills before render targets suffer.
++        let vram16 = 16 * GIB;
++        let budget16 = 14 * GIB;
++        assert!(!should_spill_decoded_texture(vram16, budget16, 0, 0, 4096, 86 * MIB));
++        assert!(should_spill_decoded_texture(vram16, budget16, 0, 7 * GIB, 4096, 86 * MIB));
++    }
+ }
+ 
+diff --git a/runtime/droidloom-gpu-server/src/manual.rs b/runtime/droidloom-gpu-server/src/manual.rs
+index d4f5b93..3fe232f 100644
+--- a/runtime/droidloom-gpu-server/src/manual.rs
++++ b/runtime/droidloom-gpu-server/src/manual.rs
+@@ -26,6 +26,8 @@ const DEVICE_LOCAL: u32 = 0x1;
+ const HOST_VISIBLE: u32 = 0x2;
+ const HOST_COHERENT: u32 = 0x4;
+ const HOST_CACHED: u32 = 0x8;
++const MEMORY_HEAP_DEVICE_LOCAL: u32 = 0x1;
++const IMAGE_USAGE_RENDER_TARGET: u32 = 0x10 | 0x20; // COLOR_ATTACHMENT | DEPTH_STENCIL_ATTACHMENT
+ /// Row alignment of a linear buffer image. NVIDIA loses the device on a
+ /// linear image with shorter-aligned rows instead of refusing it.
+ const LINEAR_PITCH: u64 = 128;
+@@ -399,6 +401,7 @@ pub unsafe fn h_vkCreateDevice(s: &mut Server, record: *mut u8) -> *mut u8 {
+         let result = (s.fns.vkCreateDevice)(physical, info, core::ptr::null(), &raw mut device);
+         if result == VK_SUCCESS {
+             let gdpa = s.fns.vkGetDeviceProcAddr;
++            s.device_physical.insert(device, physical);
+             if s.devices == 0 {
+                 let mut memory = core::mem::zeroed::<VkPhysicalDeviceMemoryProperties>();
+                 (s.fns.vkGetPhysicalDeviceMemoryProperties)(physical, &raw mut memory);
+@@ -408,6 +411,14 @@ pub unsafe fn h_vkCreateDevice(s: &mut Server, record: *mut u8) -> *mut u8 {
+                 for i in 0..s.memory_type_count as usize {
+                     s.memory_types[i] = memory.memoryTypes[i].propertyFlags;
+                 }
++                let best_vram_heap = (0..memory.memoryHeapCount as usize)
++                    .filter(|&h| memory.memoryHeaps[h].flags & MEMORY_HEAP_DEVICE_LOCAL != 0)
++                    .max_by_key(|&h| memory.memoryHeaps[h].size);
++                if let Some(heap_idx) = best_vram_heap {
++                    s.vram_heap_index = Some(heap_idx);
++                    s.vram_total = memory.memoryHeaps[heap_idx].size;
++                    let _ = vram_headroom(s, device);
++                }
+                 s.system_memory_type = (0..s.memory_type_count)
+                     .filter(|&i| s.memory_types[i as usize] & DEVICE_LOCAL == 0)
+                     .min_by_key(|&i| s.memory_types[i as usize]);
+@@ -658,6 +669,30 @@ unsafe fn external(info: *const VkMemoryAllocateInfo) -> bool {
+     false
+ }
+ 
++/// Query live `(vram_total, heap_budget, heap_usage)` for the primary
++/// `DEVICE_LOCAL` heap via `VK_EXT_memory_budget`, throttled to 100 ms.
++pub unsafe fn vram_headroom(s: &mut Server, device: usize) -> (u64, u64, u64) {
++    let Some(heap_idx) = s.vram_heap_index else {
++        return (0, 0, 0);
++    };
++    let fresh = s.vram_budget_at.is_some_and(|at| at.elapsed().as_millis() < 100);
++    if !fresh && let Some(&physical) = s.device_physical.get(&device) {
++        unsafe {
++            let mut budget = core::mem::zeroed::<VkPhysicalDeviceMemoryBudgetPropertiesEXT>();
++            budget.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT;
++            let mut props = core::mem::zeroed::<VkPhysicalDeviceMemoryProperties2>();
++            props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2;
++            props.pNext = (&raw mut budget).cast();
++            (s.fns.vkGetPhysicalDeviceMemoryProperties2)(physical, &raw mut props);
++            let reported_budget = budget.heapBudget[heap_idx];
++            s.vram_budget_cached = if reported_budget > 0 { reported_budget } else { s.vram_total * 3 / 4 };
++            s.vram_usage_cached = budget.heapUsage[heap_idx];
++            s.vram_budget_at = Some(std::time::Instant::now());
++        }
++    }
++    (s.vram_total, s.vram_budget_cached, s.vram_usage_cached)
++}
++
+ /// Pick a compatible non-DEVICE_LOCAL fallback type when VRAM is exhausted.
+ unsafe fn oom_fallback_type(s: &Server, device: usize, info: *const VkMemoryAllocateInfo) -> Option<u32> {
+     unsafe {
+@@ -708,9 +743,12 @@ pub unsafe fn h_vkAllocateMemory(s: &mut Server, record: *mut u8) -> *mut u8 {
+             {
+                 if let Some(dedicated) = find::<VkMemoryDedicatedAllocateInfo>((*info).pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO)
+                     && (*dedicated).image != 0
+-                    && s.compressed.contains_key(&(*dedicated).image)
+                 {
+-                    priority_info.priority = 0.25;
++                    if s.compressed.contains_key(&(*dedicated).image) {
++                        priority_info.priority = 0.25;
++                    } else if s.render_targets.contains(&(*dedicated).image) {
++                        priority_info.priority = 1.0;
++                    }
+                 }
+                 (*info).pNext = (&raw const priority_info).cast();
+             }
+@@ -835,7 +873,14 @@ pub unsafe fn h_vkCreateImage(s: &mut Server, record: *mut u8) -> *mut u8 {
+             None if crate::shadow::wanted_foreign(&*info) => crate::shadow::create_foreign(s, device, info),
+             None => match crate::compressed::format((*info).format) {
+                 Some(format) => crate::compressed::create(s, device, info, format),
+-                None => create_image(s, device, info),
++                None => {
++                    let is_rt = (*info).usage & IMAGE_USAGE_RENDER_TARGET != 0;
++                    let image = create_image(s, device, info);
++                    if is_rt {
++                        s.render_targets.insert(image);
++                    }
++                    image
++                }
+             },
+         };
+         s.set((*f).pImage, image);
+@@ -935,11 +980,13 @@ pub unsafe fn h_vkDestroyImage(s: &mut Server, record: *mut u8) -> *mut u8 {
+         if let Some(release) = s.releases.remove(&(*f).image) {
+             crate::shadow::destroy_release(s, device, release);
+         }
+-        if let Some(foreign) = s.foreign.remove(&s.h((*f).image)) {
++        let host_image = s.h((*f).image);
++        s.render_targets.remove(&host_image);
++        if let Some(foreign) = s.foreign.remove(&host_image) {
+             crate::shadow::destroy_foreign(s, device, foreign);
+         }
+-        crate::compressed::destroy(s, s.h((*f).image));
+-        (s.fns.vkDestroyImage)(device, s.h((*f).image), core::ptr::null());
++        crate::compressed::destroy(s, host_image);
++        (s.fns.vkDestroyImage)(device, host_image, core::ptr::null());
+         if let Some(memory) = s.image_memory.remove(&(*f).image) {
+             (s.fns.vkFreeMemory)(device, memory, core::ptr::null());
+         }
+diff --git a/runtime/droidloom-gpu-server/src/rt.rs b/runtime/droidloom-gpu-server/src/rt.rs
+index 278ba1a..8fe92b7 100644
+--- a/runtime/droidloom-gpu-server/src/rt.rs
++++ b/runtime/droidloom-gpu-server/src/rt.rs
+@@ -3,8 +3,9 @@
+ 
+ use core::ffi::c_int;
+ use core::sync::atomic::Ordering;
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ use std::os::fd::{AsFd, IntoRawFd, OwnedFd};
++use std::time::Instant;
+ 
+ use droidloom_gpu_protocol::generated::vk::{PFN_vkGetInstanceProcAddr, VkDeviceMemory, VkFence, VkResult, VkSemaphore};
+ use droidloom_gpu_protocol::layout::{Control, Header, RING_OFFSET, RING_SIZE};
+@@ -56,17 +57,32 @@ pub struct Server {
+     pub gipa: PFN_vkGetInstanceProcAddr,
+     /// Devices created on this connection.
+     pub devices: usize,
++    /// Host `VkDevice -> VkPhysicalDevice` mapping so budget queries always
++    /// use the live physical device of the active logical device.
++    pub device_physical: HashMap<usize, usize>,
+     pub timelines: HashMap<u64, Timeline>,
+     /// Property flags of the device's memory types, as Android sees them.
+     pub memory_types: [u32; 32],
+     /// Number of valid entries in `memory_types`.
+     pub memory_type_count: u32,
++    /// Primary `DEVICE_LOCAL` heap index and total capacity in bytes.
++    pub vram_heap_index: Option<usize>,
++    pub vram_total: u64,
++    /// Cached `VK_EXT_memory_budget` snapshot for `vram_heap_index`.
++    pub vram_budget_cached: u64,
++    pub vram_usage_cached: u64,
++    pub vram_budget_at: Option<Instant>,
++    /// Live decoded ASTC/ETC2 image footprint admitted to VRAM vs system memory.
++    pub decoded_vram_bytes: u64,
++    pub decoded_sysmem_bytes: u64,
+     /// Non-device-local system memory type used as OOM fallback for device-local allocations.
+     pub system_memory_type: Option<u32>,
+     /// Host-visible system memory type usable with memfd host pointer import.
+     pub host_memfd_type: Option<u32>,
+     /// Whether `VK_EXT_memory_priority` is enabled on the device.
+     pub has_memory_priority: bool,
++    /// Render target / depth-stencil host image handles kept at maximum VRAM priority.
++    pub render_targets: HashSet<u64>,
+     /// Host-visible system-memory allocations, backed by memfds shared with
+     /// the client.
+     pub shared: HashMap<u64, Shm>,
+@@ -133,12 +149,21 @@ impl Server {
+             drm,
+             gipa,
+             devices: 0,
++            device_physical: HashMap::new(),
+             timelines: HashMap::new(),
+             memory_types: [0; 32],
+             memory_type_count: 0,
++            vram_heap_index: None,
++            vram_total: 0,
++            vram_budget_cached: 0,
++            vram_usage_cached: 0,
++            vram_budget_at: None,
++            decoded_vram_bytes: 0,
++            decoded_sysmem_bytes: 0,
+             system_memory_type: None,
+             host_memfd_type: None,
+             has_memory_priority: false,
++            render_targets: HashSet::new(),
+             shared: HashMap::new(),
+             shown: HashMap::new(),
+             host_memory,
+diff --git a/runtime/droidloom-gpu-server/src/shadow.rs b/runtime/droidloom-gpu-server/src/shadow.rs
+index 62ff0c6..77a42ec 100644
+--- a/runtime/droidloom-gpu-server/src/shadow.rs
++++ b/runtime/droidloom-gpu-server/src/shadow.rs
+@@ -337,7 +337,12 @@ pub unsafe fn h_vkGetImageMemoryRequirements(s: &mut Server, record: *mut u8) ->
+     unsafe {
+         let f = record.add(8).cast::<frame::vkGetImageMemoryRequirements>();
+         let requirements: *mut VkMemoryRequirements = rt::at(record, (*f).pMemoryRequirements);
+-        (s.fns.vkGetImageMemoryRequirements)(s.h((*f).device) as usize, bound(s, s.h((*f).image)), requirements);
++        let device = s.h((*f).device) as usize;
++        let image = s.h((*f).image);
++        (s.fns.vkGetImageMemoryRequirements)(device, bound(s, image), requirements);
++        if let Some(max_dim) = s.compressed.get(&image).map(|c| c.max_dim) {
++            crate::compressed::place_decoded_texture(s, device, Some(image), max_dim, &mut *requirements);
++        }
+         rt::next(record)
+     }
+ }
+@@ -347,10 +352,15 @@ pub unsafe fn h_vkGetImageMemoryRequirements2(s: &mut Server, record: *mut u8) -
+         let f = record.add(8).cast::<frame::vkGetImageMemoryRequirements2>();
+         let info: *mut VkImageMemoryRequirementsInfo2 = rt::at(record, (*f).pInfo);
+         crate::generated::patch_VkImageMemoryRequirementsInfo2(s, record, info);
+-        (*info).image = bound(s, (*info).image);
++        let device = s.h((*f).device) as usize;
++        let image = (*info).image;
++        (*info).image = bound(s, image);
+         let requirements: *mut VkMemoryRequirements2 = rt::at(record, (*f).pMemoryRequirements);
+         crate::generated::link_chain(record, (&raw mut (*requirements).pNext).cast());
+-        (s.fns.vkGetImageMemoryRequirements2)(s.h((*f).device) as usize, info, requirements);
++        (s.fns.vkGetImageMemoryRequirements2)(device, info, requirements);
++        if let Some(max_dim) = s.compressed.get(&image).map(|c| c.max_dim) {
++            crate::compressed::place_decoded_texture(s, device, Some(image), max_dim, &mut (*requirements).memoryRequirements);
++        }
+         rt::next(record)
+     }
+ }

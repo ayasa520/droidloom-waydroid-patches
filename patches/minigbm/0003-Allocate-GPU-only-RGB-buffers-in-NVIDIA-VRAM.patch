@@ -1,0 +1,604 @@
+From 213b257a1c34644f220d3aa6d0f4be4ff532ad83 Mon Sep 17 00:00:00 2001
+From: Rikka <ayasa0520@gmail.com>
+Date: Fri, 11 Dec 2026 20:45:08 +0800
+Subject: [PATCH 3/3] Allocate GPU-only RGB buffers in NVIDIA VRAM
+
+---
+ gbm_mesa_driver/Android.mk   |   2 +
+ gbm_mesa_driver/gbm_nvidia.c | 524 ++++++++++++++++++++++++++++++++++-
+ 2 files changed, 525 insertions(+), 1 deletion(-)
+
+diff --git a/gbm_mesa_driver/Android.mk b/gbm_mesa_driver/Android.mk
+index eafad5c..62a1373 100644
+--- a/gbm_mesa_driver/Android.mk
++++ b/gbm_mesa_driver/Android.mk
+@@ -27,10 +27,12 @@ LOCAL_SRC_FILES := \
+ LOCAL_SRC_FILES_x86 := gbm_nvidia.c
+ LOCAL_SRC_FILES_x86_64 := gbm_nvidia.c
+ LOCAL_CFLAGS_x86 := -D_FILE_OFFSET_BITS=64
++LOCAL_HEADER_LIBRARIES_x86_64 := vulkan_headers
+ 
+ LOCAL_SHARED_LIBRARIES := \
+     libcutils             \
+     libdrm                \
++    libdl                 \
+     libgbm_mesa           \
+     liblog                \
+ 
+diff --git a/gbm_mesa_driver/gbm_nvidia.c b/gbm_mesa_driver/gbm_nvidia.c
+index 4e026fa..36309fe 100644
+--- a/gbm_mesa_driver/gbm_nvidia.c
++++ b/gbm_mesa_driver/gbm_nvidia.c
+@@ -3,6 +3,7 @@
+ #ifndef _GNU_SOURCE
+ #define _GNU_SOURCE
+ #endif
++#include <dlfcn.h>
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <pthread.h>
+@@ -13,6 +14,7 @@
+ #include <string.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
++#include <time.h>
+ #include <unistd.h>
+ 
+ #include "../drv.h"
+@@ -25,13 +27,23 @@
+ 
+ #include "gbm_mesa_wrapper.h"
+ 
++#ifdef __LP64__
++#define VK_NO_PROTOTYPES
++#include <vulkan/vulkan.h>
++#endif
++
+ #ifdef __ANDROID__
+ #include <android/log.h>
++#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "waydroid-nvidia-gbm", __VA_ARGS__)
++#define LOGW(...) __android_log_print(ANDROID_LOG_WARN, "waydroid-nvidia-gbm", __VA_ARGS__)
+ #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "waydroid-nvidia-gbm", __VA_ARGS__)
+ #else
++#define LOGI(...) do { fprintf(stderr, "I/waydroid-nvidia-gbm: " __VA_ARGS__); fputc('\n', stderr); } while (0)
++#define LOGW(...) do { fprintf(stderr, "W/waydroid-nvidia-gbm: " __VA_ARGS__); fputc('\n', stderr); } while (0)
+ #define LOGE(...) do { fprintf(stderr, "E/waydroid-nvidia-gbm: " __VA_ARGS__); fputc('\n', stderr); } while (0)
+ #endif
+ 
++#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+ #define MAX_VRAM_ALLOCATION (UINT64_C(1) << 30)
+ 
+ struct gbm_device {
+@@ -70,6 +82,505 @@ static uint32_t pixel_bytes(uint32_t format)
+     }
+ }
+ 
++#ifdef __LP64__
++
++#define VRAM_MAX_MODIFIERS 32
++#define VRAM_IMAGE_USAGE                                                                           \
++    (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |                            \
++     VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)
++#define VRAM_FORMAT_FEATURES                                                                       \
++    (VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT | VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT |       \
++     VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |                    \
++     VK_FORMAT_FEATURE_TRANSFER_DST_BIT)
++
++struct vram_format {
++    uint32_t drm_format;
++    VkFormat vk_format;
++    bool listed;
++    uint32_t count;
++    uint64_t modifiers[VRAM_MAX_MODIFIERS];
++};
++
++static struct vram_format vram_formats[] = {
++    { .drm_format = DRM_FORMAT_ABGR8888, .vk_format = VK_FORMAT_R8G8B8A8_UNORM },
++    { .drm_format = DRM_FORMAT_XBGR8888, .vk_format = VK_FORMAT_R8G8B8A8_UNORM },
++    { .drm_format = DRM_FORMAT_ARGB8888, .vk_format = VK_FORMAT_B8G8R8A8_UNORM },
++    { .drm_format = DRM_FORMAT_XRGB8888, .vk_format = VK_FORMAT_B8G8R8A8_UNORM },
++    { .drm_format = DRM_FORMAT_RGB565, .vk_format = VK_FORMAT_R5G6B5_UNORM_PACK16 },
++    { .drm_format = DRM_FORMAT_ABGR2101010, .vk_format = VK_FORMAT_A2B10G10R10_UNORM_PACK32 },
++    { .drm_format = DRM_FORMAT_XBGR2101010, .vk_format = VK_FORMAT_A2B10G10R10_UNORM_PACK32 },
++    { .drm_format = DRM_FORMAT_ARGB2101010, .vk_format = VK_FORMAT_A2R10G10B10_UNORM_PACK32 },
++    { .drm_format = DRM_FORMAT_XRGB2101010, .vk_format = VK_FORMAT_A2R10G10B10_UNORM_PACK32 },
++    { .drm_format = DRM_FORMAT_ABGR16161616F, .vk_format = VK_FORMAT_R16G16B16A16_SFLOAT },
++    { .drm_format = DRM_FORMAT_XBGR16161616F, .vk_format = VK_FORMAT_R16G16B16A16_SFLOAT },
++};
++
++static struct {
++    pthread_mutex_t lock;
++    bool opened;
++    int64_t last_try_ns;
++    VkPhysicalDevice physical;
++    VkDevice device;
++    VkQueue queue;
++    uint32_t queue_family;
++    VkCommandBuffer commands;
++    VkPhysicalDeviceMemoryProperties memory;
++    PFN_vkGetPhysicalDeviceFormatProperties2 GetPhysicalDeviceFormatProperties2;
++    PFN_vkGetPhysicalDeviceImageFormatProperties2 GetPhysicalDeviceImageFormatProperties2;
++    PFN_vkCreateImage CreateImage;
++    PFN_vkDestroyImage DestroyImage;
++    PFN_vkGetImageMemoryRequirements GetImageMemoryRequirements;
++    PFN_vkAllocateMemory AllocateMemory;
++    PFN_vkFreeMemory FreeMemory;
++    PFN_vkBindImageMemory BindImageMemory;
++    PFN_vkGetImageSubresourceLayout GetImageSubresourceLayout;
++    PFN_vkGetImageDrmFormatModifierPropertiesEXT GetImageDrmFormatModifierPropertiesEXT;
++    PFN_vkGetMemoryFdKHR GetMemoryFdKHR;
++    PFN_vkBeginCommandBuffer BeginCommandBuffer;
++    PFN_vkCmdPipelineBarrier CmdPipelineBarrier;
++    PFN_vkCmdClearColorImage CmdClearColorImage;
++    PFN_vkEndCommandBuffer EndCommandBuffer;
++    PFN_vkQueueSubmit QueueSubmit;
++    PFN_vkQueueWaitIdle QueueWaitIdle;
++} vk_state = { .lock = PTHREAD_MUTEX_INITIALIZER };
++
++static int64_t monotonic_ns(void)
++{
++    struct timespec ts = { 0 };
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (int64_t)ts.tv_sec * INT64_C(1000000000) + ts.tv_nsec;
++}
++
++static bool vram_open_locked(void)
++{
++    static const char *const extensions[] = {
++        VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
++        VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
++        VK_EXT_IMAGE_DRM_FORMAT_MODIFIER_EXTENSION_NAME,
++        VK_EXT_QUEUE_FAMILY_FOREIGN_EXTENSION_NAME,
++    };
++    const VkApplicationInfo application = {
++        .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
++        .pApplicationName = "waydroid-nvidia-gbm",
++        .apiVersion = VK_API_VERSION_1_2,
++    };
++    const VkInstanceCreateInfo instance_info = {
++        .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
++        .pApplicationInfo = &application,
++    };
++    const float priority = 1.0f;
++    const VkDeviceQueueCreateInfo queue_info = {
++        .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
++        .queueFamilyIndex = 0,
++        .queueCount = 1,
++        .pQueuePriorities = &priority,
++    };
++    const VkDeviceCreateInfo device_info = {
++        .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
++        .queueCreateInfoCount = 1,
++        .pQueueCreateInfos = &queue_info,
++        .enabledExtensionCount = ARRAY_SIZE(extensions),
++        .ppEnabledExtensionNames = extensions,
++    };
++    const VkCommandPoolCreateInfo pool_info = {
++        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
++        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
++        .queueFamilyIndex = 0,
++    };
++    VkCommandBufferAllocateInfo commands_info = {
++        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
++        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
++        .commandBufferCount = 1,
++    };
++
++    void *library = dlopen("libvulkan.so", RTLD_NOW | RTLD_LOCAL);
++#ifndef __ANDROID__
++    if (!library)
++        library = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
++#endif
++    if (!library) {
++        LOGW("VRAM allocator: dlopen(libvulkan) failed: %s", dlerror());
++        return false;
++    }
++    PFN_vkGetInstanceProcAddr gipa =
++        (PFN_vkGetInstanceProcAddr)dlsym(library, "vkGetInstanceProcAddr");
++    if (!gipa) {
++        LOGW("VRAM allocator: missing vkGetInstanceProcAddr");
++        return false;
++    }
++
++#define INSTANCE_FN(inst, name) ((PFN_vk##name)gipa((inst), "vk" #name))
++    PFN_vkCreateInstance CreateInstance = INSTANCE_FN(VK_NULL_HANDLE, CreateInstance);
++    if (!CreateInstance)
++        return false;
++
++    VkInstance instance = VK_NULL_HANDLE;
++    VkResult result = CreateInstance(&instance_info, NULL, &instance);
++    if (result != VK_SUCCESS) {
++        LOGW("VRAM allocator: vkCreateInstance failed (%d)", result);
++        return false;
++    }
++
++    PFN_vkDestroyInstance DestroyInstance = INSTANCE_FN(instance, DestroyInstance);
++    PFN_vkEnumeratePhysicalDevices EnumeratePhysicalDevices =
++        INSTANCE_FN(instance, EnumeratePhysicalDevices);
++    PFN_vkCreateDevice CreateDevice = INSTANCE_FN(instance, CreateDevice);
++    PFN_vkGetPhysicalDeviceMemoryProperties GetPhysicalDeviceMemoryProperties =
++        INSTANCE_FN(instance, GetPhysicalDeviceMemoryProperties);
++    PFN_vkGetDeviceProcAddr gdpa = INSTANCE_FN(instance, GetDeviceProcAddr);
++    vk_state.GetPhysicalDeviceFormatProperties2 =
++        INSTANCE_FN(instance, GetPhysicalDeviceFormatProperties2);
++    vk_state.GetPhysicalDeviceImageFormatProperties2 =
++        INSTANCE_FN(instance, GetPhysicalDeviceImageFormatProperties2);
++#undef INSTANCE_FN
++
++    if (!EnumeratePhysicalDevices || !CreateDevice || !GetPhysicalDeviceMemoryProperties ||
++        !gdpa || !vk_state.GetPhysicalDeviceFormatProperties2 ||
++        !vk_state.GetPhysicalDeviceImageFormatProperties2) {
++        LOGW("VRAM allocator: missing Vulkan 1.1 instance functions");
++        if (DestroyInstance)
++            DestroyInstance(instance, NULL);
++        return false;
++    }
++
++    uint32_t count = 1;
++    result = EnumeratePhysicalDevices(instance, &count, &vk_state.physical);
++    if ((result != VK_SUCCESS && result != VK_INCOMPLETE) || count < 1) {
++        LOGW("VRAM allocator: no Vulkan physical device (%d, count=%u)", result, count);
++        if (DestroyInstance)
++            DestroyInstance(instance, NULL);
++        return false;
++    }
++
++    result = CreateDevice(vk_state.physical, &device_info, NULL, &vk_state.device);
++    if (result != VK_SUCCESS) {
++        LOGW("VRAM allocator: vkCreateDevice failed (%d)", result);
++        if (DestroyInstance)
++            DestroyInstance(instance, NULL);
++        return false;
++    }
++
++    GetPhysicalDeviceMemoryProperties(vk_state.physical, &vk_state.memory);
++    vk_state.queue_family = 0;
++
++#define DEVICE_FN(name) ((PFN_vk##name)gdpa(vk_state.device, "vk" #name))
++    PFN_vkDestroyDevice DestroyDevice = DEVICE_FN(DestroyDevice);
++#define FAIL_DEVICE(msg)                                                                           \
++    do {                                                                                           \
++        LOGW("VRAM allocator: " msg);                                                              \
++        if (DestroyDevice)                                                                         \
++            DestroyDevice(vk_state.device, NULL);                                                  \
++        vk_state.device = VK_NULL_HANDLE;                                                          \
++        if (DestroyInstance)                                                                       \
++            DestroyInstance(instance, NULL);                                                       \
++        return false;                                                                              \
++    } while (0)
++#define KEEP(name)                                                                                 \
++    do {                                                                                           \
++        if (!(vk_state.name = DEVICE_FN(name)))                                                    \
++            FAIL_DEVICE("missing vk" #name);                                                       \
++    } while (0)
++
++    KEEP(CreateImage);
++    KEEP(DestroyImage);
++    KEEP(GetImageMemoryRequirements);
++    KEEP(AllocateMemory);
++    KEEP(FreeMemory);
++    KEEP(BindImageMemory);
++    KEEP(GetImageSubresourceLayout);
++    KEEP(GetImageDrmFormatModifierPropertiesEXT);
++    KEEP(GetMemoryFdKHR);
++    KEEP(BeginCommandBuffer);
++    KEEP(CmdPipelineBarrier);
++    KEEP(CmdClearColorImage);
++    KEEP(EndCommandBuffer);
++    KEEP(QueueSubmit);
++    KEEP(QueueWaitIdle);
++
++    PFN_vkGetDeviceQueue GetDeviceQueue = DEVICE_FN(GetDeviceQueue);
++    PFN_vkCreateCommandPool CreateCommandPool = DEVICE_FN(CreateCommandPool);
++    PFN_vkAllocateCommandBuffers AllocateCommandBuffers = DEVICE_FN(AllocateCommandBuffers);
++#undef KEEP
++#undef DEVICE_FN
++
++    if (!GetDeviceQueue || !CreateCommandPool || !AllocateCommandBuffers)
++        FAIL_DEVICE("missing queue/command-pool functions");
++
++    GetDeviceQueue(vk_state.device, vk_state.queue_family, 0, &vk_state.queue);
++    VkCommandPool pool = VK_NULL_HANDLE;
++    if (CreateCommandPool(vk_state.device, &pool_info, NULL, &pool) != VK_SUCCESS)
++        FAIL_DEVICE("vkCreateCommandPool failed");
++    commands_info.commandPool = pool;
++    if (AllocateCommandBuffers(vk_state.device, &commands_info, &vk_state.commands) != VK_SUCCESS)
++        FAIL_DEVICE("vkAllocateCommandBuffers failed");
++#undef FAIL_DEVICE
++
++    LOGI("VRAM allocator initialized over Vulkan");
++    return true;
++}
++
++static bool vram_exports_locked(VkFormat format, uint64_t modifier)
++{
++    const VkPhysicalDeviceImageDrmFormatModifierInfoEXT layout = {
++        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_DRM_FORMAT_MODIFIER_INFO_EXT,
++        .drmFormatModifier = modifier,
++        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++    };
++    const VkPhysicalDeviceExternalImageFormatInfo external = {
++        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO,
++        .pNext = &layout,
++        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++    };
++    const VkPhysicalDeviceImageFormatInfo2 info = {
++        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
++        .pNext = &external,
++        .format = format,
++        .type = VK_IMAGE_TYPE_2D,
++        .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
++        .usage = VRAM_IMAGE_USAGE,
++    };
++    VkExternalImageFormatProperties exported = {
++        .sType = VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES,
++    };
++    VkImageFormatProperties2 properties = {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2,
++        .pNext = &exported,
++    };
++    return vk_state.GetPhysicalDeviceImageFormatProperties2(vk_state.physical, &info,
++                                                            &properties) == VK_SUCCESS &&
++           (exported.externalMemoryProperties.externalMemoryFeatures &
++            VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) != 0;
++}
++
++static void vram_list_locked(struct vram_format *entry)
++{
++    VkDrmFormatModifierPropertiesEXT listed[64];
++    VkDrmFormatModifierPropertiesListEXT list = {
++        .sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
++        .drmFormatModifierCount = ARRAY_SIZE(listed),
++        .pDrmFormatModifierProperties = listed,
++    };
++    VkFormatProperties2 properties = {
++        .sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2,
++        .pNext = &list,
++    };
++    vk_state.GetPhysicalDeviceFormatProperties2(vk_state.physical, entry->vk_format, &properties);
++    for (uint32_t i = 0; i < list.drmFormatModifierCount; i++) {
++        if (listed[i].drmFormatModifier == DRM_FORMAT_MOD_LINEAR ||
++            listed[i].drmFormatModifierPlaneCount != 1 ||
++            (listed[i].drmFormatModifierTilingFeatures & VRAM_FORMAT_FEATURES) !=
++                VRAM_FORMAT_FEATURES ||
++            entry->count == VRAM_MAX_MODIFIERS ||
++            !vram_exports_locked(entry->vk_format, listed[i].drmFormatModifier))
++            continue;
++        entry->modifiers[entry->count++] = listed[i].drmFormatModifier;
++    }
++    entry->listed = true;
++    LOGI("VRAM modifiers for %.4s: %u", (const char *)&entry->drm_format, entry->count);
++}
++
++/* Clear newly allocated VRAM and flush it to VK_QUEUE_FAMILY_FOREIGN_EXT so
++ * stale VRAM contents never leak into translucent surfaces or drop shadows.
++ */
++static bool vram_clear_locked(VkImage image)
++{
++    const VkCommandBufferBeginInfo begin = {
++        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
++        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
++    };
++    const VkImageSubresourceRange all = {
++        .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++        .levelCount = 1,
++        .layerCount = 1,
++    };
++    const VkImageMemoryBarrier to_clear = {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
++        .image = image,
++        .subresourceRange = all,
++    };
++    const VkImageMemoryBarrier to_foreign = {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
++        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
++        .dstAccessMask = 0,
++        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
++        .srcQueueFamilyIndex = vk_state.queue_family,
++        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
++        .image = image,
++        .subresourceRange = all,
++    };
++    const VkClearColorValue zero = { { 0.0f, 0.0f, 0.0f, 0.0f } };
++    const VkSubmitInfo submit = {
++        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
++        .commandBufferCount = 1,
++        .pCommandBuffers = &vk_state.commands,
++    };
++
++    if (vk_state.BeginCommandBuffer(vk_state.commands, &begin) != VK_SUCCESS)
++        return false;
++    vk_state.CmdPipelineBarrier(vk_state.commands, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++                                VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &to_clear);
++    vk_state.CmdClearColorImage(vk_state.commands, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
++                                &zero, 1, &all);
++    vk_state.CmdPipelineBarrier(vk_state.commands, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1,
++                                &to_foreign);
++    return vk_state.EndCommandBuffer(vk_state.commands) == VK_SUCCESS &&
++           vk_state.QueueSubmit(vk_state.queue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS &&
++           vk_state.QueueWaitIdle(vk_state.queue) == VK_SUCCESS;
++}
++
++static int vram_alloc_locked(struct vram_format *entry, struct alloc_args *args)
++{
++    const VkImageDrmFormatModifierListCreateInfoEXT modifiers = {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_LIST_CREATE_INFO_EXT,
++        .drmFormatModifierCount = entry->count,
++        .pDrmFormatModifiers = entry->modifiers,
++    };
++    const VkExternalMemoryImageCreateInfo external = {
++        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO,
++        .pNext = &modifiers,
++        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++    };
++    const VkImageCreateInfo image_info = {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
++        .pNext = &external,
++        .imageType = VK_IMAGE_TYPE_2D,
++        .format = entry->vk_format,
++        .extent = { args->width, args->height, 1 },
++        .mipLevels = 1,
++        .arrayLayers = 1,
++        .samples = VK_SAMPLE_COUNT_1_BIT,
++        .tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT,
++        .usage = VRAM_IMAGE_USAGE,
++        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
++        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
++    };
++    VkMemoryDedicatedAllocateInfo dedicated = {
++        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
++    };
++    const VkExportMemoryAllocateInfo exported = {
++        .sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
++        .pNext = &dedicated,
++        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++    };
++    VkMemoryAllocateInfo memory_info = {
++        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++        .pNext = &exported,
++        .memoryTypeIndex = UINT32_MAX,
++    };
++    VkMemoryGetFdInfoKHR fd_info = {
++        .sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR,
++        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++    };
++    const VkImageSubresource plane = {
++        .aspectMask = VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT,
++    };
++    VkImageDrmFormatModifierPropertiesEXT chosen = {
++        .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_PROPERTIES_EXT,
++    };
++    VkMemoryRequirements requirements;
++    VkSubresourceLayout layout;
++    VkDeviceMemory memory = VK_NULL_HANDLE;
++    VkImage image = VK_NULL_HANDLE;
++    int fd = -1;
++    int ret = -ENOMEM;
++
++    if (vk_state.CreateImage(vk_state.device, &image_info, NULL, &image) != VK_SUCCESS)
++        return -EINVAL;
++    vk_state.GetImageMemoryRequirements(vk_state.device, image, &requirements);
++
++    /* Prefer non-host-visible DEVICE_LOCAL VRAM so ReBAR stays free. */
++    for (uint32_t i = 0; i < vk_state.memory.memoryTypeCount; i++) {
++        VkMemoryPropertyFlags flags = vk_state.memory.memoryTypes[i].propertyFlags;
++        if (!(requirements.memoryTypeBits & (1u << i)) ||
++            !(flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
++            continue;
++        if (memory_info.memoryTypeIndex == UINT32_MAX)
++            memory_info.memoryTypeIndex = i;
++        if (!(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
++            memory_info.memoryTypeIndex = i;
++            break;
++        }
++    }
++    if (memory_info.memoryTypeIndex == UINT32_MAX || requirements.size > MAX_VRAM_ALLOCATION)
++        goto out;
++
++    memory_info.allocationSize = requirements.size;
++    dedicated.image = image;
++    if (vk_state.AllocateMemory(vk_state.device, &memory_info, NULL, &memory) != VK_SUCCESS ||
++        vk_state.BindImageMemory(vk_state.device, image, memory, 0) != VK_SUCCESS ||
++        !vram_clear_locked(image) ||
++        vk_state.GetImageDrmFormatModifierPropertiesEXT(vk_state.device, image, &chosen) !=
++            VK_SUCCESS)
++        goto out;
++
++    vk_state.GetImageSubresourceLayout(vk_state.device, image, &plane, &layout);
++    if (layout.offset != 0 || layout.rowPitch == 0 || layout.rowPitch > UINT32_MAX)
++        goto out;
++
++    fd_info.memory = memory;
++    if (vk_state.GetMemoryFdKHR(vk_state.device, &fd_info, &fd) != VK_SUCCESS || fd < 0)
++        goto out;
++
++    off_t length = lseek(fd, 0, SEEK_END);
++    if (length < (off_t)requirements.size || (uint64_t)length > MAX_VRAM_ALLOCATION) {
++        close(fd);
++        goto out;
++    }
++    lseek(fd, 0, SEEK_SET);
++
++    args->out_fd = fd;
++    args->out_stride = (uint32_t)layout.rowPitch;
++    args->out_map_stride = 0;
++    args->out_modifier = chosen.drmFormatModifier;
++    ret = 0;
++
++out:
++    vk_state.DestroyImage(vk_state.device, image, NULL);
++    if (memory != VK_NULL_HANDLE)
++        vk_state.FreeMemory(vk_state.device, memory, NULL);
++    return ret;
++}
++
++static int allocate_vram(struct alloc_args *args)
++{
++    struct vram_format *entry = NULL;
++    for (size_t i = 0; i < ARRAY_SIZE(vram_formats); i++) {
++        if (vram_formats[i].drm_format == args->drm_format) {
++            entry = &vram_formats[i];
++            break;
++        }
++    }
++    if (!entry)
++        return -ENOTSUP;
++
++    int ret = -ENOTSUP;
++    pthread_mutex_lock(&vk_state.lock);
++    if (!vk_state.opened) {
++        int64_t now = monotonic_ns();
++        if (vk_state.last_try_ns == 0 || now - vk_state.last_try_ns >= INT64_C(1000000000)) {
++            vk_state.last_try_ns = now;
++            vk_state.opened = vram_open_locked();
++        }
++    }
++    if (vk_state.opened) {
++        if (!entry->listed)
++            vram_list_locked(entry);
++        if (entry->count > 0)
++            ret = vram_alloc_locked(entry, args);
++    }
++    pthread_mutex_unlock(&vk_state.lock);
++    return ret;
++}
++
++#endif /* __LP64__ */
++
+ static struct gbm_device *open_device(int render_fd)
+ {
+     (void)render_fd;
+@@ -134,6 +645,17 @@ static int allocate_linear_dma_heap(struct alloc_args *args)
+     return 0;
+ }
+ 
++static int allocate(struct alloc_args *args)
++{
++#ifdef __LP64__
++    if (!args->force_linear && !args->needs_map_stride) {
++        if (allocate_vram(args) == 0)
++            return 0;
++    }
++#endif
++    return allocate_linear_dma_heap(args);
++}
++
+ static struct gbm_bo *import_buffer(struct gbm_device *device, int fd, uint32_t width,
+                                     uint32_t height, uint32_t stride, uint64_t modifier,
+                                     uint32_t format)
+@@ -266,7 +788,7 @@ static void unmap_buffer(struct gbm_bo *bo, void *addr)
+ static struct gbm_ops ops = {
+     .dev_create = open_device,
+     .dev_destroy = close_device,
+-    .alloc = allocate_linear_dma_heap,
++    .alloc = allocate,
+     .import = import_buffer,
+     .free = free_buffer,
+     .map = map_buffer,

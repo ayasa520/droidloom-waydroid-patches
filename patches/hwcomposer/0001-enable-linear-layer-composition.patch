@@ -1,0 +1,156 @@
+diff --git a/hwcomposer/hwcomposer.cpp b/hwcomposer/hwcomposer.cpp
+index d24b035..123834a 100644
+--- a/hwcomposer/hwcomposer.cpp
++++ b/hwcomposer/hwcomposer.cpp
+@@ -19,6 +19,7 @@
+ 
+ #include <errno.h>
+ #include <pthread.h>
++#include <algorithm>
+ #include <semaphore.h>
+ #include <stdlib.h>
+ #include <sys/time.h>
+@@ -185,6 +186,49 @@ namespace {
+     }
+ }
+ 
++// Present the shared RGB buffers as layers when the compositor cannot
++// import NVIDIA's tiled buffers. This removes a round trip through VRAM.
++static bool hybrid_composition(const display &display, const char *gralloc) {
++    if (strcmp(gralloc, "minigbm_gbm_mesa") || !display.dmabuf ||
++        !display.subcompositor || !display.viewporter)
++        return false;
++
++    const auto rgba = display.modifiers.find(DRM_FORMAT_ABGR8888);
++    if (rgba == display.modifiers.end())
++        return false;
++    const auto &modifiers = rgba->second;
++    return std::find(modifiers.begin(), modifiers.end(), DRM_FORMAT_MOD_LINEAR) != modifiers.end() &&
++           std::none_of(modifiers.begin(), modifiers.end(), [](uint64_t modifier) {
++               return fourcc_mod_get_vendor(modifier) == DRM_FORMAT_MOD_VENDOR_NVIDIA;
++           });
++}
++
++bool can_present_hybrid_layer(const display &display, const hwc_layer_1 &layer) {
++    if (!layer.handle || layer.planeAlpha != 255 || layer.compositionType == HWC_SIDEBAND)
++        return false;
++    const auto *handle = reinterpret_cast<const cros_gralloc_handle *>(layer.handle);
++    // This HWC imports one plane and leaves color conversion to SurfaceFlinger.
++    if (handle->num_planes != 1 || handle->format_modifier != DRM_FORMAT_MOD_LINEAR)
++        return false;
++    switch (handle->format) {
++        case DRM_FORMAT_ABGR8888:
++        case DRM_FORMAT_ARGB8888:
++            if (layer.blending != HWC_BLENDING_PREMULT)
++                return false;
++            break;
++        case DRM_FORMAT_XBGR8888:
++        case DRM_FORMAT_XRGB8888:
++        case DRM_FORMAT_RGB565:
++            break;
++        default:
++            return false;
++    }
++    const auto formats = display.modifiers.find(handle->format);
++    return formats != display.modifiers.end() &&
++           std::find(formats->second.begin(), formats->second.end(), handle->format_modifier) !=
++               formats->second.end();
++}
++
+ static int hwc_prepare(hwc_composer_device_1_t* dev,
+                        size_t numDisplays, hwc_display_contents_1_t** displays) {
+     if (HWC_DISPLAY_PRIMARY >= numDisplays || !displays)
+@@ -770,7 +814,13 @@ static int hwc_open(const struct hw_module_t* module, const char* name,
+         ALOGW("multi window mode requested but wl_subcompositor is not supported. Disabling it.");
+         pdev->multi_windows = false;
+     }
+-    pdev->should_compose = property_get_bool("persist.waydroid.use_subsurface", false) || pdev->multi_windows;
++    char gralloc[PROPERTY_VALUE_MAX];
++    property_get("ro.hardware.gralloc", gralloc, "default");
++    bool explicit_subsurfaces = property_get("persist.waydroid.use_subsurface", property, "") > 0;
++    pdev->hybrid_composition = !explicit_subsurfaces && !pdev->multi_windows &&
++                               hybrid_composition(*pdev->display, gralloc);
++    pdev->should_compose = property_get_bool("persist.waydroid.use_subsurface", false) ||
++                           pdev->multi_windows || pdev->hybrid_composition;
+     if (pdev->should_compose && !pdev->display->subcompositor) {
+         ALOGW("usage of subsurfaces requested but wl_subcompositor is not supported. Disabling it.");
+         pdev->should_compose = false;
+diff --git a/hwcomposer/hwcomposer.h b/hwcomposer/hwcomposer.h
+index b147f38..4bb99fd 100644
+--- a/hwcomposer/hwcomposer.h
++++ b/hwcomposer/hwcomposer.h
+@@ -76,10 +76,12 @@ struct waydroid_hwc_composer_device_1 : hwc_composer_device_1_t {
+     int timeline_fd;
+     int next_sync_point;
+     bool should_compose;
++    bool hybrid_composition;
+     bool multi_windows;
+ 
+     std::unique_ptr<waydroid_mode> selected_mode;
+ };
+ 
++bool can_present_hybrid_layer(const display &display, const hwc_layer_1 &layer);
+ int apply_hwc_layer_to_window(waydroid_hwc_composer_device_1 *pdev, hwc_layer_1 *hwc_layer, size_t hwc_layer_index, window *window);
+ bool is_blacklisted(struct waydroid_hwc_composer_device_1* pdev, const std::string &app_id, const std::string &component);
+diff --git a/hwcomposer/modes/waydroid_mode.cpp b/hwcomposer/modes/waydroid_mode.cpp
+index a4a214a..b397522 100644
+--- a/hwcomposer/modes/waydroid_mode.cpp
++++ b/hwcomposer/modes/waydroid_mode.cpp
+@@ -47,8 +47,8 @@ void neutralize_remaining_subsurfaces(waydroid_hwc_composer_device_1 *pdev) {
+ }
+ 
+ 
+-void skipped_layers_helper::setup_for_each_layer(size_t i, const hwc_layer_1 &layer) {
+-    if (layer.flags & HWC_SKIP_LAYER) {
++void skipped_layers_helper::setup_for_each_layer(size_t i, const hwc_layer_1 &layer, bool client) {
++    if (client || layer.flags & HWC_SKIP_LAYER) {
+         if (m_first_skipped == UNSET_VALUE) {
+             m_first_skipped = i;
+         }
+diff --git a/hwcomposer/modes/waydroid_mode.h b/hwcomposer/modes/waydroid_mode.h
+index a93cb50..faba387 100644
+--- a/hwcomposer/modes/waydroid_mode.h
++++ b/hwcomposer/modes/waydroid_mode.h
+@@ -65,7 +65,7 @@ class skipped_layers_helper {
+     hwc_layer_1 *m_framebuffer_target {};
+ 
+   public:
+-    void setup_for_each_layer(size_t i, const hwc_layer_1 &layer);
++    void setup_for_each_layer(size_t i, const hwc_layer_1 &layer, bool client = false);
+     void setup_set(hwc_layer_1 *layers, size_t size);
+ 
+     // Safe to call after setup_for_each_layer
+diff --git a/hwcomposer/modes/waydroid_mode_impl.h b/hwcomposer/modes/waydroid_mode_impl.h
+index 000b388..79eaa21 100644
+--- a/hwcomposer/modes/waydroid_mode_impl.h
++++ b/hwcomposer/modes/waydroid_mode_impl.h
+@@ -36,9 +36,14 @@ class compositing_window_mode : public virtual waydroid_mode {
+     }
+ 
+   public:
+-    int setup_prepare(waydroid_hwc_composer_device_1 *, hwc_display_contents_1_t *contents) override {
++    int setup_prepare(waydroid_hwc_composer_device_1 *pdev, hwc_display_contents_1_t *contents) override {
+         for (size_t i = 0; i < contents->numHwLayers; ++i) {
+-            skipped_layers.setup_for_each_layer(i, contents->hwLayers[i]);
++            const auto &layer = contents->hwLayers[i];
++            const bool client = pdev->hybrid_composition &&
++                                layer.compositionType != HWC_FRAMEBUFFER_TARGET &&
++                                !(layer.flags & HWC_IS_CURSOR_LAYER) &&
++                                !can_present_hybrid_layer(*pdev->display, layer);
++            skipped_layers.setup_for_each_layer(i, layer, client);
+         }
+         return 0;
+     }
+diff --git a/hwcomposer/wayland-hwc.cpp b/hwcomposer/wayland-hwc.cpp
+index c75d93c..0df78a9 100644
+--- a/hwcomposer/wayland-hwc.cpp
++++ b/hwcomposer/wayland-hwc.cpp
+@@ -2124,6 +2124,8 @@ create_display(const char *gralloc)
+     wl_registry_add_listener(display->registry,
+                  &registry_listener, display);
+     wl_display_roundtrip(display->display);
++    // Drain the formats and modifiers announced by the registry's dmabuf bind.
++    wl_display_roundtrip(display->display);
+ 
+     if (pthread_create(&display->wayland_thread, nullptr, hwc_wayland_thread, display->display) != 0) {
+         ALOGE("Couldn't create wayland thread");
