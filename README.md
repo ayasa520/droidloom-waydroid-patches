@@ -1,6 +1,6 @@
 # Droidloom GPU forwarding for Waydroid
 
-This project builds an installable Waydroid driver package from upstream Droidloom, Waydroid minigbm and Waydroid hwcomposer. Each upstream source tree has its own ordered series under `patches/`.
+This project builds an installable Waydroid driver package from upstream Droidloom, Waydroid minigbm, Waydroid hwcomposer and AOSP ANGLE. Each upstream source tree has its own ordered series under `patches/`.
 
 ## Install
 
@@ -23,20 +23,22 @@ From the project root, run `./build.sh`. It fetches the selected upstream commit
 | `DROIDLOOM_COMMIT` | `denialwm/droidloom` | `708779dbbbc729502261c829978820ca839e6c52` |
 | `MINIGBM_COMMIT` | `waydroid/android_external_minigbm` | `e5a7769a4892cd1b6c61c56a8bedfc9b93584704` |
 | `HWCOMPOSER_COMMIT` | `waydroid/android_hardware_waydroid` | `a575cfcc12ab79a122844218f2c6df5bd208cca0` |
+| `ANGLE_COMMIT` | AOSP `platform/external/angle` | `353815e0d958c63adc3425df35baf61f097d2da2` |
 
 Use full commit IDs when overriding defaults. An override must still accept the patch series and be compatible with the target vendor image.
+
+The ANGLE pin matches the AOSP `android-13.0.0_r75` revision shipped by the target Waydroid vendor build. The build fetches it from the AOSP mirror, applies the Vulkan foreign-image ownership backport and the Android hardware-buffer linkage fix, and compiles the three x86_64 libraries from its `Android.bp` module definitions.
 
 Set these build inputs before running the command:
 
 | Variable | Build input |
 | --- | --- |
-| `ANDROID_NDK_ROOT` | Android NDK with x86 and x86_64 API 33 compilers. |
+| `ANDROID_NDK_ROOT` | Android NDK with x86 and x86_64 API 33 compilers, an x86_64 API 28 compiler and `sources/android/cpufeatures`. |
 | `ANDROID_HEADERS` | Matching Android 13 platform source and generated HIDL headers. The directory contains `system/`, `frameworks/`, `hardware/`, `external/libcxx/include` and `generated-headers/`. |
 | `WAYDROID_IMAGE_ROOT` | Extracted libraries from the target image. Include `vendor/build.prop`, `vendor/{lib,lib64}`, `system/{lib,lib64}` and `apex/com.android.vndk.current/{lib,lib64}`. |
 | `HWC_BUILD_INPUTS` | The x86_64 Android Wayland build inputs described below. |
-| `ANGLE_LIB_DIR` | Directory containing the three original `*_angle.so` files extracted from `system/lib64` in the Android SDK 37.0 x86_64 Default system image (ANGLE revision `8d8796935e4faeaf19e67ac0a5949e71a5252e7f`). |
 | `GBM_HEADER` | Mesa GBM header, defaulting to `/usr/include/gbm.h`. |
 
 `HWC_BUILD_INPUTS` contains Wayland sources under `wayland/src`, generated core headers and `libwayland-client.a` under `wayland-build/src`, Wayland protocol C files and headers under `protocol/`, the Waydroid HIDL headers under `generated/`, libxkbcommon headers under `libxkbcommon/include`, and Android x86_64 static libraries at `xkb-build/libxkbcommon.a` and `prefix/lib/libffi.a`. Use the protocols referenced by the pinned hwcomposer tree.
 
-The build also needs Git, GNU tar, Python 3, readelf, glslangValidator, Rust 1.93.0, and Rust 1.99.0 with the `x86_64-linux-android` target.
+The build also needs Git, GNU tar, Python 3, Ninja, readelf, glslangValidator, Rust 1.93.0, and Rust 1.99.0 with the `x86_64-linux-android` target.
