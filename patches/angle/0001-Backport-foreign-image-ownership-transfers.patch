@@ -1,0 +1,301 @@
+From 41ef7d61541b0347a94b9d87aac9196f641b9c23 Mon Sep 17 00:00:00 2001
+From: Rikka <ayasa0520@gmail.com>
+Date: Fri, 11 Dec 2026 21:15:57 +0800
+Subject: [PATCH] Vulkan: Backport foreign image ownership transfers
+
+Return imported images to VK_QUEUE_FAMILY_FOREIGN_EXT after a full submission and acquire them again on use. Retain each image until its release barrier is submitted.
+
+Backport-of: 0f75fc3d91b5b79ec35b2bd406f16dcd4ed014c0
+
+Full-submission timing: 6bb47e67e73c09a1fad7ef75155edd2ec847610e
+---
+ src/libANGLE/renderer/vulkan/ContextVk.cpp  | 42 +++++++++++++-
+ src/libANGLE/renderer/vulkan/ContextVk.h    |  7 +++
+ src/libANGLE/renderer/vulkan/vk_helpers.cpp | 62 +++++++++++++++++++--
+ src/libANGLE/renderer/vulkan/vk_helpers.h   |  6 ++
+ 4 files changed, 110 insertions(+), 7 deletions(-)
+
+diff --git a/src/libANGLE/renderer/vulkan/ContextVk.cpp b/src/libANGLE/renderer/vulkan/ContextVk.cpp
+index cd37e36..f56415b 100644
+--- a/src/libANGLE/renderer/vulkan/ContextVk.cpp
++++ b/src/libANGLE/renderer/vulkan/ContextVk.cpp
+@@ -43,6 +43,7 @@
+ #include "libANGLE/trace.h"
+ 
+ #include <iostream>
++#include <utility>
+ 
+ namespace rx
+ {
+@@ -925,7 +926,13 @@ ContextVk::ContextVk(const gl::State &state, gl::ErrorSet *errorSet, RendererVk
+     mPerfMonitorCounters.push_back(vulkanGroup);
+ }
+ 
+-ContextVk::~ContextVk() = default;
++ContextVk::~ContextVk()
++{
++    for (vk::ImageHelper *image : mForeignImagesInUse)
++    {
++        image->mForeignContext = nullptr;
++    }
++}
+ 
+ void ContextVk::onDestroy(const gl::Context *context)
+ {
+@@ -6094,6 +6101,14 @@ angle::Result ContextVk::flushAndGetSerial(const vk::Semaphore *signalSemaphore,
+     // Avoid calling vkQueueSubmit() twice, since submitFrame() below will do that.
+     ANGLE_TRY(flushCommandsAndEndRenderPassWithoutQueueSubmit(renderPassClosureReason));
+ 
++    // Release external images after all their render and transfer commands.  A submission of
++    // just the outside-render-pass commands may leave uses in the active render pass.
++    for (const VkImageMemoryBarrier &barrier : takeForeignImageReleases())
++    {
++        mOutsideRenderPassCommands->getCommandBuffer().imageBarrier(
++            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, barrier);
++    }
++
+     if (mIsAnyHostVisibleBufferWritten)
+     {
+         // Make sure all writes to host-visible buffers are flushed.  We have no way of knowing
+@@ -6366,6 +6381,31 @@ angle::Result ContextVk::onBufferReleaseToExternal(const vk::BufferHelper &buffe
+     return angle::Result::Continue;
+ }
+ 
++void ContextVk::onForeignImageUse(vk::ImageHelper *image)
++{
++    ASSERT(image->mForeignContext == nullptr);
++    image->mForeignContext = this;
++    mForeignImagesInUse.insert(image);
++    // Keep the image alive through the full submission, including its release barrier.
++    image->retain(&mResourceUseList);
++}
++
++void ContextVk::finalizeForeignImage(vk::ImageHelper *image)
++{
++    ASSERT(image->mForeignContext == this);
++    mForeignImageReleases.push_back(image->releaseToForeign());
++    mForeignImagesInUse.erase(image);
++}
++
++std::vector<VkImageMemoryBarrier> ContextVk::takeForeignImageReleases()
++{
++    while (!mForeignImagesInUse.empty())
++    {
++        finalizeForeignImage(*mForeignImagesInUse.begin());
++    }
++    return std::exchange(mForeignImageReleases, {});
++}
++
+ angle::Result ContextVk::onImageReleaseToExternal(const vk::ImageHelper &image)
+ {
+     if (IsRenderPassStartedAndUsesImage(*mRenderPassCommands, image))
+diff --git a/src/libANGLE/renderer/vulkan/ContextVk.h b/src/libANGLE/renderer/vulkan/ContextVk.h
+index d8f7840..09aba50 100644
+--- a/src/libANGLE/renderer/vulkan/ContextVk.h
++++ b/src/libANGLE/renderer/vulkan/ContextVk.h
+@@ -11,6 +11,7 @@
+ #define LIBANGLE_RENDERER_VULKAN_CONTEXTVK_H_
+ 
+ #include <condition_variable>
++#include <unordered_set>
+ 
+ #include "common/PackedEnums.h"
+ #include "common/vulkan/vk_headers.h"
+@@ -544,6 +545,8 @@ class ContextVk : public ContextImpl, public vk::Context, public MultisampleText
+ 
+     angle::Result onBufferReleaseToExternal(const vk::BufferHelper &buffer);
+     angle::Result onImageReleaseToExternal(const vk::ImageHelper &image);
++    void onForeignImageUse(vk::ImageHelper *image);
++    void finalizeForeignImage(vk::ImageHelper *image);
+ 
+     void onImageRenderPassRead(VkImageAspectFlags aspectFlags,
+                                vk::ImageLayout imageLayout,
+@@ -1081,6 +1084,8 @@ class ContextVk : public ContextImpl, public vk::Context, public MultisampleText
+ 
+     void writeAtomicCounterBufferDriverUniformOffsets(uint32_t *offsetsOut, size_t offsetsSize);
+ 
++    std::vector<VkImageMemoryBarrier> takeForeignImageReleases();
++
+     angle::Result submitFrame(const vk::Semaphore *signalSemaphore, Serial *submitSerialOut);
+     angle::Result submitFrameOutsideCommandBufferOnly(Serial *submitSerialOut);
+     angle::Result submitCommands(const vk::Semaphore *signalSemaphore, Serial *submitSerialOut);
+@@ -1351,6 +1356,8 @@ class ContextVk : public ContextImpl, public vk::Context, public MultisampleText
+ 
+     // List of all resources currently being used by this ContextVk's recorded commands.
+     vk::ResourceUseList mResourceUseList;
++    std::unordered_set<vk::ImageHelper *> mForeignImagesInUse;
++    std::vector<VkImageMemoryBarrier> mForeignImageReleases;
+ 
+     egl::ContextPriority mContextPriority;
+ 
+diff --git a/src/libANGLE/renderer/vulkan/vk_helpers.cpp b/src/libANGLE/renderer/vulkan/vk_helpers.cpp
+index e2e6fcb..58c59a8 100644
+--- a/src/libANGLE/renderer/vulkan/vk_helpers.cpp
++++ b/src/libANGLE/renderer/vulkan/vk_helpers.cpp
+@@ -337,6 +337,19 @@ constexpr angle::PackedEnumMap<ImageLayout, ImageMemoryBarrierData> kImageMemory
+             PipelineStage::InvalidEnum,
+         },
+     },
++    {
++        ImageLayout::ForeignAccess,
++        ImageMemoryBarrierData{
++            "ForeignAccess",
++            VK_IMAGE_LAYOUT_GENERAL,
++            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
++            VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
++            VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
++            0,
++            ResourceAccess::Write,
++            PipelineStage::BottomOfPipe,
++        },
++    },
+     {
+         ImageLayout::ExternalShadersReadOnly,
+         ImageMemoryBarrierData{
+@@ -4635,6 +4648,8 @@ ImageHelper::ImageHelper(ImageHelper &&other)
+       mImageAndViewGarbage(std::move(other.mImageAndViewGarbage))
+ {
+     ASSERT(this != &other);
++    // Imported images keep a stable ImageHelper owned by their external image sibling.
++    ASSERT(other.mForeignContext == nullptr);
+     other.resetCachedProperties();
+ }
+ 
+@@ -4994,6 +5009,12 @@ void ImageHelper::deriveExternalImageTiling(const void *createInfoChain)
+ 
+ void ImageHelper::releaseImage(RendererVk *renderer)
+ {
++    if (mForeignContext != nullptr)
++    {
++        // Save the release barrier before the ImageHelper goes away.  The retained resource
++        // keeps the Vulkan image alive until the context submits it.
++        mForeignContext->finalizeForeignImage(this);
++    }
+     CollectGarbage(&mImageAndViewGarbage, &mImage, &mDeviceMemory);
+     // Notify us if the application pattern causes the views to keep getting reallocated and create
+     // infinite garbage
+@@ -5681,8 +5702,8 @@ bool ImageHelper::usedByCurrentRenderPassAsAttachmentAndSampler() const
+ 
+ bool ImageHelper::isReadBarrierNecessary(ImageLayout newLayout) const
+ {
+-    // If transitioning to a different layout, we need always need a barrier.
+-    if (mCurrentLayout != newLayout)
++    // A foreign image must be acquired even if the new layout matches the old one.
++    if (mCurrentLayout != newLayout || mCurrentQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
+     {
+         return true;
+     }
+@@ -5796,6 +5817,19 @@ ANGLE_INLINE void ImageHelper::initImageMemoryBarrierStruct(
+     imageMemoryBarrier->subresourceRange.layerCount     = mLayerCount;
+ }
+ 
++VkImageMemoryBarrier ImageHelper::releaseToForeign()
++{
++    VkImageMemoryBarrier barrier = {};
++    initImageMemoryBarrierStruct(getAspectFlags(), ImageLayout::ForeignAccess,
++                                 VK_QUEUE_FAMILY_FOREIGN_EXT, &barrier);
++    mCurrentLayout               = ImageLayout::ForeignAccess;
++    mCurrentQueueFamilyIndex     = VK_QUEUE_FAMILY_FOREIGN_EXT;
++    mLastNonShaderReadOnlyLayout = ImageLayout::Undefined;
++    mCurrentShaderReadStageMask  = 0;
++    mForeignContext              = nullptr;
++    return barrier;
++}
++
+ // Generalized to accept both "primary" and "secondary" command buffers.
+ template <typename CommandBufferT>
+ void ImageHelper::barrierImpl(Context *context,
+@@ -5818,6 +5852,12 @@ void ImageHelper::barrierImpl(Context *context,
+         return;
+     }
+ 
++    if (mCurrentQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT)
++    {
++        newQueueFamilyIndex = context->getRenderer()->getQueueFamilyIndex();
++        static_cast<ContextVk *>(context)->onForeignImageUse(this);
++    }
++
+     // Make sure we never transition out of SharedPresent
+     ASSERT(mCurrentLayout != ImageLayout::SharedPresent || newLayout == ImageLayout::SharedPresent);
+ 
+@@ -5858,8 +5898,9 @@ bool ImageHelper::updateLayoutAndBarrier(Context *context,
+     {
+         newLayout = ImageLayout::SharedPresent;
+     }
+-    bool barrierModified = false;
+-    if (newLayout == mCurrentLayout)
++    const bool acquireFromForeign = mCurrentQueueFamilyIndex == VK_QUEUE_FAMILY_FOREIGN_EXT;
++    bool barrierModified           = false;
++    if (newLayout == mCurrentLayout && !acquireFromForeign)
+     {
+         const ImageMemoryBarrierData &layoutData = kImageMemoryBarrierData[mCurrentLayout];
+         // RAR is not a hazard and doesn't require a barrier, especially as the image layout hasn't
+@@ -5878,7 +5919,8 @@ bool ImageHelper::updateLayoutAndBarrier(Context *context,
+         VkPipelineStageFlags srcStageMask = GetImageLayoutSrcStageMask(context, transitionFrom);
+         VkPipelineStageFlags dstStageMask = GetImageLayoutDstStageMask(context, transitionTo);
+ 
+-        if (IsShaderReadOnlyLayout(transitionTo) && IsShaderReadOnlyLayout(transitionFrom))
++        if (!acquireFromForeign && IsShaderReadOnlyLayout(transitionTo) &&
++            IsShaderReadOnlyLayout(transitionFrom))
+         {
+             // If we are switching between different shader stage reads, then there is no actual
+             // layout change or access type change. We only need a barrier if we are making a read
+@@ -5900,8 +5942,16 @@ bool ImageHelper::updateLayoutAndBarrier(Context *context,
+         else
+         {
+             VkImageMemoryBarrier imageMemoryBarrier = {};
+-            initImageMemoryBarrierStruct(aspectMask, newLayout, mCurrentQueueFamilyIndex,
++            const uint32_t queueFamilyIndex =
++                acquireFromForeign ? context->getRenderer()->getQueueFamilyIndex()
++                                   : mCurrentQueueFamilyIndex;
++            initImageMemoryBarrierStruct(aspectMask, newLayout, queueFamilyIndex,
+                                          &imageMemoryBarrier);
++            if (acquireFromForeign)
++            {
++                static_cast<ContextVk *>(context)->onForeignImageUse(this);
++                mCurrentQueueFamilyIndex = queueFamilyIndex;
++            }
+             // if we transition from shaderReadOnly, we must add in stashed shader stage masks since
+             // there might be outstanding shader reads from stages other than current layout. We do
+             // not insert barrier between one shaderRead to another shaderRead
+diff --git a/src/libANGLE/renderer/vulkan/vk_helpers.h b/src/libANGLE/renderer/vulkan/vk_helpers.h
+index b9a0d87..a975b60 100644
+--- a/src/libANGLE/renderer/vulkan/vk_helpers.h
++++ b/src/libANGLE/renderer/vulkan/vk_helpers.h
+@@ -1458,6 +1458,7 @@ enum class ImageLayout
+     SharedPresent,
+     // The rest of the layouts.
+     ExternalPreInitialized,
++    ForeignAccess,
+     ExternalShadersReadOnly,
+     ExternalShadersWrite,
+     TransferSrc,
+@@ -1538,6 +1539,8 @@ bool CanCopyWithTransfer(RendererVk *renderer,
+ class ImageViewHelper;
+ class ImageHelper final : public Resource, public angle::Subject
+ {
++    friend class rx::ContextVk;
++
+   public:
+     ImageHelper();
+     ImageHelper(ImageHelper &&other);
+@@ -2246,6 +2249,8 @@ class ImageHelper final : public Resource, public angle::Subject
+     // extents are not known).
+     void removeSupersededUpdates(ContextVk *contextVk, gl::TexLevelMask skipLevelsMask);
+ 
++    VkImageMemoryBarrier releaseToForeign();
++
+     void initImageMemoryBarrierStruct(VkImageAspectFlags aspectMask,
+                                       ImageLayout newLayout,
+                                       uint32_t newQueueFamilyIndex,
+@@ -2382,6 +2387,7 @@ class ImageHelper final : public Resource, public angle::Subject
+     // Current state.
+     ImageLayout mCurrentLayout;
+     uint32_t mCurrentQueueFamilyIndex;
++    ContextVk *mForeignContext = nullptr;
+     // For optimizing transition between different shader readonly layouts
+     ImageLayout mLastNonShaderReadOnlyLayout;
+     VkPipelineStageFlags mCurrentShaderReadStageMask;
+-- 
+2.56.1
+
