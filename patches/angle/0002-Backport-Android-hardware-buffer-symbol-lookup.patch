@@ -1,0 +1,100 @@
+From 38c0100863bd13f51d4ea8898696de191c2d5f3d Mon Sep 17 00:00:00 2001
+From: Mohan Maiya <m.maiya@samsung.com>
+Date: Tue, 13 Sep 2022 15:11:54 -0700
+Subject: [PATCH] Vulkan: Fix a cornercase bug when dynamically loading AHB
+ APIs.
+
+The commit 122a1cc583f0 enabled dynamic loading of AHB APIs but did
+not handle the cornercase where some Android system services load
+"libnativewindow.so" with the RTLD_LOCAL flag. In such cases AHB
+APIs would not be resolvable through dlsym lookup. Explicitly dlopen
+"libnativewindow.so" in such cases.
+
+Bug: angleproject:7656
+Change-Id: Ie74140ad816b756e1afc325d370f26bcb09428ca
+Reviewed-on: https://chromium-review.googlesource.com/c/angle/angle/+/3894658
+Reviewed-by: Shahbaz Youssefi <syoussefi@chromium.org>
+Commit-Queue: Shahbaz Youssefi <syoussefi@chromium.org>
+Reviewed-by: Peng Huang <penghuang@chromium.org>
+Reviewed-by: Yiwei Zhang <zzyiwei@chromium.org>
+---
+ .../renderer/vulkan/android/AHBFunctions.cpp  | 38 ++++++++++++++++---
+ .../renderer/vulkan/android/AHBFunctions.h    |  4 ++
+ 2 files changed, 37 insertions(+), 5 deletions(-)
+
+diff --git a/src/libANGLE/renderer/vulkan/android/AHBFunctions.cpp b/src/libANGLE/renderer/vulkan/android/AHBFunctions.cpp
+index f118f8e7e15..d987020004c 100644
+--- a/src/libANGLE/renderer/vulkan/android/AHBFunctions.cpp
++++ b/src/libANGLE/renderer/vulkan/android/AHBFunctions.cpp
+@@ -6,6 +6,8 @@
+ 
+ #include "libANGLE/renderer/vulkan/android/AHBFunctions.h"
+ 
++#include "common/debug.h"
++
+ #include <dlfcn.h>
+ 
+ namespace rx
+@@ -20,16 +22,42 @@ void AssignFn(void *handle, const char *name, T &fn)
+     fn = reinterpret_cast<T>(dlsym(handle, name));
+ }
+ 
++constexpr char kNativeWindowLibraryName[] = "libnativewindow.so";
++constexpr char kAhbAcquireFunctionName[]  = "AHardwareBuffer_acquire";
++constexpr char kAhbDescribeFunctionName[] = "AHardwareBuffer_describe";
++constexpr char kAhbReleaseFunctionName[]  = "AHardwareBuffer_release";
++
+ }  // namespace
+ 
+-AHBFunctions::AHBFunctions()
++AHBFunctions::AHBFunctions() : mLibNativeWindowHandle(nullptr)
+ {
+     void *handle = dlopen(nullptr, RTLD_NOW);
+-    AssignFn(handle, "AHardwareBuffer_acquire", mAcquireFn);
+-    AssignFn(handle, "AHardwareBuffer_describe", mDescribeFn);
+-    AssignFn(handle, "AHardwareBuffer_release", mReleaseFn);
++    getAhbProcAddresses(handle);
++
++    // Some services load "libnativewindow.so" with RTLD_LOCAL flag resulting in AHB function
++    // symbols being unresolvable through dlsym. Account for such cases and explicitly dlopen the
++    // library.
++    if (!valid())
++    {
++        mLibNativeWindowHandle = dlopen(kNativeWindowLibraryName, RTLD_NOW);
++        ASSERT(mLibNativeWindowHandle);
++        getAhbProcAddresses(mLibNativeWindowHandle);
++    }
+ }
+ 
+-AHBFunctions::~AHBFunctions() = default;
++AHBFunctions::~AHBFunctions()
++{
++    if (mLibNativeWindowHandle)
++    {
++        dlclose(mLibNativeWindowHandle);
++    }
++}
++
++void AHBFunctions::getAhbProcAddresses(void *handle)
++{
++    AssignFn(handle, kAhbAcquireFunctionName, mAcquireFn);
++    AssignFn(handle, kAhbDescribeFunctionName, mDescribeFn);
++    AssignFn(handle, kAhbReleaseFunctionName, mReleaseFn);
++}
+ 
+ }  // namespace rx
+diff --git a/src/libANGLE/renderer/vulkan/android/AHBFunctions.h b/src/libANGLE/renderer/vulkan/android/AHBFunctions.h
+index a078216c519..4974bb462ce 100644
+--- a/src/libANGLE/renderer/vulkan/android/AHBFunctions.h
++++ b/src/libANGLE/renderer/vulkan/android/AHBFunctions.h
+@@ -36,6 +36,10 @@ class AHBFunctions
+     PFN_AHARDWAREBUFFER_acquire mAcquireFn   = nullptr;
+     PFN_AHARDWAREBUFFER_describe mDescribeFn = nullptr;
+     PFN_AHARDWAREBUFFER_release mReleaseFn   = nullptr;
++
++    void getAhbProcAddresses(void *handle);
++
++    void *mLibNativeWindowHandle;
+ };
+ 
+ }  // namespace rx

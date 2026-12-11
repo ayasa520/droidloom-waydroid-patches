@@ -27,7 +27,7 @@ From the project root, run `./build.sh`. It fetches the selected upstream commit
 
 Use full commit IDs when overriding defaults. An override must still accept the patch series and be compatible with the target vendor image.
 
-The ANGLE pin matches the AOSP `android-13.0.0_r75` revision shipped by the target Waydroid vendor build. The build fetches it from the AOSP mirror, applies the Vulkan foreign-image ownership backport and the Android hardware-buffer linkage fix, and compiles the three x86_64 libraries from its `Android.bp` module definitions.
+The ANGLE pin matches the AOSP `android-13.0.0_r75` revision shipped by the target Waydroid vendor build. The build fetches it from the AOSP mirror, applies the upstream backports for Vulkan foreign-image ownership and Android hardware-buffer symbol lookup, and compiles the three x86_64 libraries from its `Android.bp` module definitions. [Foreign-image ownership](https://github.com/google/angle/commit/0f75fc3d91b5b79ec35b2bd406f16dcd4ed014c0) · [Hardware-buffer symbol lookup](https://github.com/google/angle/commit/38c0100863bd13f51d4ea8898696de191c2d5f3d)
 
 Set these build inputs before running the command:
 
