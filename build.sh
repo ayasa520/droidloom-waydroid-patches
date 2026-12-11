@@ -86,7 +86,7 @@ import sys
 
 source, destination = map(Path, sys.argv[1:])
 metadata = json.loads(subprocess.check_output([
-    "cargo", "+1.93.0", "metadata", "--locked", "--offline", "--format-version=1",
+    "cargo", "+1.93.0", "metadata", "--locked", "--format-version=1",
     "--filter-platform=x86_64-unknown-linux-gnu",
 ], cwd=source, text=True))
 notice_names = {"LICENSE", "LICENCE", "COPYING", "NOTICE", "COPYRIGHT", "AUTHORS"}
