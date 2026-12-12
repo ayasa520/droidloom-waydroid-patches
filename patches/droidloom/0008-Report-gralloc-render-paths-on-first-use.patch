@@ -1,0 +1,29 @@
+--- a/runtime/droidloom-gpu-server/src/manual.rs
++++ b/runtime/droidloom-gpu-server/src/manual.rs
+@@ -1217,10 +1217,25 @@
+         let buffer = find::<VkImportMemoryFdInfoKHR>((*info).pNext, VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR).map(|import| (*import).fd);
+         unlink((&raw mut (*info).pNext).cast(), VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR);
+         let image = match buffer {
+-            Some(fd) if crate::shadow::wanted(&*info) => crate::shadow::create(s, device, info, fd, (*f).pImage),
++            Some(fd) if crate::shadow::wanted(&*info) => {
++                let image = crate::shadow::create(s, device, info, fd, (*f).pImage);
++                static FIRST_COPY: std::sync::Once = std::sync::Once::new();
++                FIRST_COPY.call_once(|| {
++                    let extent = (*info).extent;
++                    eprintln!("droidloom-gpu-server: linear gralloc target {}x{} format {} uses a copy from VRAM", extent.width, extent.height, (*info).format);
++                });
++                image
++            }
+             Some(fd) => {
+                 let image = create_image(s, device, info);
+                 let memory = import_gralloc(s, device, image, fd);
++                if (*info).usage & IMAGE_USAGE_RENDER_TARGET != 0 {
++                    static FIRST_DIRECT: std::sync::Once = std::sync::Once::new();
++                    FIRST_DIRECT.call_once(|| {
++                        let extent = (*info).extent;
++                        eprintln!("droidloom-gpu-server: direct gralloc target {}x{} format {} uses the imported DMA-BUF", extent.width, extent.height, (*info).format);
++                    });
++                }
+                 s.image_memory.insert((*f).pImage, memory);
+                 image
+             }

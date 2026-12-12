@@ -1,0 +1,7 @@
+[Unit]
+Description=Droidloom GPU server for Waydroid
+Requires=droidloom-waydroid.socket
+PartOf=droidloom-waydroid.socket
+
+[Service]
+ExecStart=/var/lib/waydroid/overlay/host/droidloom-gpu-server

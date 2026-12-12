@@ -4,7 +4,7 @@ This project builds an installable Waydroid driver package from upstream Droidlo
 
 ## Install
 
-The archive targets Waydroid Android 13 x86_64 with the x86 ABI enabled, vendor build `eng.aleast.20261022.130727`, and a Wayland desktop driven by an NVIDIA GPU. The installer supplies the 32-bit and 64-bit GBM wrappers, 64-bit ANGLE, `hwcomposer.waydroid.so` and the Droidloom Vulkan HAL. It checks the vendor build before installing.
+The archive targets Waydroid Android 13 x86_64 with the x86 ABI enabled, vendor build `eng.aleast.20261022.130727`, and a Wayland desktop with an NVIDIA GPU. Testing has focused on desktops driven directly by NVIDIA. On mixed-GPU systems, Android can reuse an existing Intel or AMD render node for synchronization while the host runs Vulkan on NVIDIA. Cross-GPU presentation is experimental. The installer supplies the 32-bit and 64-bit GBM wrappers, 64-bit ANGLE, `hwcomposer.waydroid.so` and the Droidloom Vulkan HAL. It checks the vendor build before installing.
 
 ```sh
 tar -xzf waydroid-nvidia-android13-x86_64.tar.gz
@@ -12,7 +12,11 @@ cd waydroid-nvidia-android13-x86_64
 bash install.sh
 ```
 
-Choose **Install** from a terminal in the Wayland session. Keep the terminal open while using Waydroid. **Start** starts another session. **Uninstall** restores the saved configuration and overlay entries.
+Choose **Install and enable** from a terminal in your Wayland session. The installer requires a systemd user session. It installs the GPU server and both user units under `/var/lib/waydroid/overlay/host/`. After installation you can close the terminal and launch Waydroid from your desktop. No Helper process is required.
+
+The user socket listens at `%D/waydroid/data/waydroid_tmp/gpu.sock`. The first connection starts the GPU server. On a new Waydroid session the server reads the Wayland socket mounted in `config_session` to query the receiving compositor's DMA-BUF formats. If the socket cannot be queried, the server offers linear buffers.
+
+**Status** shows the configured GPU and user units. An active socket with an inactive service is normal before Android connects. **Repair service** registers the existing units again. **Uninstall** removes them and restores the saved configuration and overlay entries. Manage each installation with the tool that installed it. Remove an existing Helper extension before using the standalone installer.
 
 ### Waydroid Helper embedded window
 

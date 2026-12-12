@@ -54,6 +54,7 @@ target="$root/.work/cargo"
 )
 
 install -Dm755 "$target/release/droidloom-gpu-server" "$pkg/host/droidloom-gpu-server"
+install -m644 "$root"/systemd/droidloom-waydroid.{socket,service} "$pkg/host/"
 install -Dm644 "$target/x86_64-linux-android/release/libdroidloom_vulkan.so" "$vendor/lib64/hw/vulkan.droidloom.so"
 python3 "$root/build-android.py" "$work" "$vendor"
 
@@ -76,7 +77,7 @@ tar -C "$work/droidloom" -cf - Cargo.toml Cargo.lock rust-toolchain.toml LICENSE
     android/gpu/droidloom-vulkan graphics/droidloom-gpu-protocol graphics/droidloom-minigbm \
     graphics/droidloom-transport runtime/droidloom-gpu-server tools/droidloom-gpu-gen |
     tar -xf - -C "$pkg/source/droidloom"
-cp -a "$root/patches" "$root/build.sh" "$root/build-android.py" "$root/build-angle.py" "$root/verify-overlay.py" \
+cp -a "$root/patches" "$root/systemd" "$root/build.sh" "$root/build-android.py" "$root/build-angle.py" "$root/verify-overlay.py" \
     "$root/install.sh" "$root/README.md" "$root/LICENSES" "$pkg/source/"
 
 python3 - "$work/droidloom" "$pkg/LICENSES/rust" <<'PY_NOTICE'

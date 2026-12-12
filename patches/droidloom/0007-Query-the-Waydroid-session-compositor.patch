@@ -1,0 +1,142 @@
+--- a/runtime/droidloom-gpu-server/src/layouts.rs
++++ b/runtime/droidloom-gpu-server/src/layouts.rs
+@@ -43,7 +43,32 @@
+     }
+ }
+ 
+-fn connect_compositor() -> Option<Connection> {
++/// Waydroid writes a new mount table before each container session.
++/// The compositor can be a private socket owned by an embedded window.
++const SESSION: &str = "/var/lib/waydroid/lxc/waydroid/config_session";
++
++pub fn session_time() -> Option<std::time::SystemTime> {
++    std::fs::metadata(SESSION).ok()?.modified().ok()
++}
++
++fn waydroid_display(config: &str) -> Option<&str> {
++    config.lines().find_map(|line| {
++        let (key, entry) = line.split_once('=')?;
++        let mut fields = entry.split_whitespace();
++        let source = fields.next()?;
++        (key.trim() == "lxc.mount.entry" && fields.next()? == "run/xdg/wayland-0").then_some(source)
++    })
++}
++
++fn connect_compositor(activated: bool) -> Option<Connection> {
++    if activated {
++        let config = std::fs::read_to_string(SESSION).ok()?;
++        let display = waydroid_display(&config)?;
++        let socket = std::os::unix::net::UnixStream::connect(display).ok()?;
++        eprintln!("droidloom-gpu-server: querying DMA-BUF formats from {display}");
++        return Connection::from_socket(socket).ok();
++    }
++
+     if let Ok(connection) = Connection::connect_to_env() {
+         return Some(connection);
+     }
+@@ -64,7 +89,7 @@
+ 
+ /// Every (DRM format, modifier) the compositor imports, as its
+ /// `zwp_linux_dmabuf_v1` announces them. Empty without a compositor.
+-pub fn imported() -> Vec<(u32, u64)> {
++pub fn imported(activated: bool) -> Vec<(u32, u64)> {
+     #[derive(Default)]
+     struct State {
+         dmabuf: Option<ZwpLinuxDmabufV1>,
+@@ -87,7 +112,7 @@
+             }
+         }
+     }
+-    let Some(connection) = connect_compositor() else { return Vec::new() };
++    let Some(connection) = connect_compositor(activated) else { return Vec::new() };
+     let mut queue = connection.new_event_queue();
+     connection.display().get_registry(&queue.handle(), ());
+     let mut state = State::default();
+@@ -195,3 +220,26 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++mod waydroid_tests {
++    use super::*;
++
++    #[test]
++    fn use_the_socket_bound_into_android() {
++        for display in ["/run/user/1000/wayland-1", "/run/user/1000/wdh-test/wayland-0"] {
++            let config = format!("lxc.mount.entry = tmpfs /run/xdg none create=dir 0 0\nlxc.mount.entry = {display} run/xdg/wayland-0 none rbind,create=file 0 0");
++            assert_eq!(waydroid_display(&config), Some(display));
++        }
++        assert_eq!(waydroid_display("lxc.mount.entry = /home/user/data data none rbind 0 0"), None);
++    }
++
++    #[test]
++    fn require_both_rgba_and_rgbx_for_tiled_buffers() {
++        let modifier = 0x0300_0000_0000_0001;
++        let formats = [(fourcc(b"AB24"), modifier), (fourcc(b"XB24"), modifier)];
++        assert!(offered(Some(&formats), 37, modifier));
++        assert!(!offered(Some(&formats[..1]), 37, modifier));
++        assert!(offered(Some(&[]), 37, LINEAR));
++    }
++}
+--- a/runtime/droidloom-gpu-server/src/main.rs
++++ b/runtime/droidloom-gpu-server/src/main.rs
+@@ -68,15 +68,16 @@
+         // SAFETY: single-threaded; nothing has read the environment yet.
+         unsafe { std::env::set_var("VK_LOADER_DRIVERS_SELECT", "*nvidia*") };
+     }
+-    let listener = listener(&options.socket);
++    let (listener, activated) = listener(&options.socket);
+     let source = if chosen { "chosen by Droidloom setup" } else { "the first NVIDIA GPU" };
+     // Without a window to show them in, tests take every layout.
+-    let imported = (!options.all_layouts).then(layouts::imported);
++    let mut session = layouts::session_time();
++    let mut imported = (!options.all_layouts).then(|| layouts::imported(activated));
+     let (name, host_memory, layouts) = probe::host_gpu(&gpu, imported.as_deref());
+     let buffers = match (layouts, &imported) {
+-        (0, _) => "window buffers in system memory (the compositor imports none of its layouts)".to_owned(),
++        (0, _) => "no shared tiled RGBA layouts, using linear buffers".to_owned(),
+         (count, None) => format!("window buffers in VRAM in any of its {count} layouts"),
+-        (count, Some(_)) => format!("window buffers in VRAM (the compositor imports {count} of its layouts)"),
++        (count, Some(_)) => format!("{count} shared tiled RGBA layouts available"),
+     };
+     eprintln!(
+         "droidloom-gpu-server: forwarding Android Vulkan to {name} at {gpu} ({source}) on {render_node}, shareable memory types {:x} via memfd and {:x} via DMA-BUF, {buffers}, listening on {}",
+@@ -88,6 +89,15 @@
+     unsafe { libc::signal(libc::SIGCHLD, libc::SIG_IGN) };
+     for stream in listener.incoming() {
+         let Ok(stream) = stream else { continue };
++        // Existing workers keep their own copy. Only new clients see a new
++        // session's import formats. No compositor queries in the frame loop.
++        if activated && !options.all_layouts {
++            let current = layouts::session_time();
++            if current != session {
++                imported = Some(layouts::imported(true));
++                session = current;
++            }
++        }
+         // SAFETY: the listener is single-threaded and has loaded no driver.
+         match unsafe { libc::fork() } {
+             0 => {
+@@ -102,17 +112,18 @@
+ 
+ /// The socket systemd passes (`droidloom-gpu.socket`), whose inode the cell
+ /// keeps across server restarts, else a new one at `path`.
+-fn listener(path: &str) -> UnixListener {
++fn listener(path: &str) -> (UnixListener, bool) {
+     let activated = std::env::var("LISTEN_PID").is_ok_and(|pid| pid == std::process::id().to_string());
+     if activated {
+         if std::env::var("LISTEN_FDS").as_deref() != Ok("1") {
+             rt::fail("systemd passed other than one socket");
+         }
+         // SAFETY: socket activation hands over descriptor 3, owned by no one else.
+-        return unsafe { UnixListener::from_raw_fd(3) };
++        return (unsafe { UnixListener::from_raw_fd(3) }, true);
+     }
+     let _ = std::fs::remove_file(path);
+-    UnixListener::bind(path).unwrap_or_else(|error| rt::fail(&format!("bind {path}: {error}")))
++    let socket = UnixListener::bind(path).unwrap_or_else(|error| rt::fail(&format!("bind {path}: {error}")));
++    (socket, false)
+ }
+ 
+ fn serve(socket: OwnedFd, gpu: &str, render_node: &str, host_memory: Vec<probe::Shareable>, imported: Option<Vec<(u32, u64)>>) -> ! {

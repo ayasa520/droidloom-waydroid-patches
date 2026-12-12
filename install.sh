@@ -5,6 +5,9 @@ pkg=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 w=/var/lib/waydroid
 overlay="$w/overlay/vendor"
 nodes="$w/lxc/waydroid/config_nodes"
+host="$w/overlay/host"
+service=droidloom-waydroid.service
+listener=droidloom-waydroid.socket
 data="${XDG_DATA_HOME:-$HOME/.local/share}/waydroid/data"
 sockdir="$data/waydroid_tmp"
 socket="$sockdir/gpu.sock"
@@ -14,9 +17,7 @@ tested_vendor=eng.aleast.20261022.130727
 
 manager_pid=
 ui_pid=
-gpu_pid=
 draft=
-socket_created=false
 
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 
@@ -91,11 +92,6 @@ cleanup() {
         waydroid session stop || true
         kill "$ui_pid" 2>/dev/null || true
     fi
-    if [[ -n $gpu_pid ]]; then
-        kill "$gpu_pid" 2>/dev/null || true
-        wait "$gpu_pid" 2>/dev/null || true
-    fi
-    if $socket_created; then rm -f -- "$socket"; fi
     if [[ -n $manager_pid ]]; then kill "$manager_pid" 2>/dev/null || true; fi
     if [[ -n $draft && -d $draft ]]; then rm -r -- "$draft"; fi
 }
@@ -136,7 +132,17 @@ choose_gpu() {
 }
 
 write_config() {
-    local work=$1
+    local work=$1 node driver
+    local render=$render
+    # The selected NVIDIA GPU runs Vulkan on the host. Reuse a native
+    # Waydroid DRM timeline on desktops with an Intel or AMD render node.
+    while read -r node; do
+        [[ -c $node ]] || continue
+        driver=$(readlink -f "/sys/class/drm/${node##*/}/device/driver")
+        case ${driver##*/} in
+            i915|xe|amdgpu) render=$node; break ;;
+        esac
+    done < <(awk '$1 == "lxc.mount.entry" && $3 ~ /^\/dev\/dri\/renderD[0-9]+$/ && $4 == substr($3,2) {print $3}' "$work/config_nodes")
     local -a properties=(
         ro.hardware.gralloc=minigbm_gbm_mesa
         ro.hardware.egl=angle
@@ -240,7 +246,16 @@ restore_files() {
 }
 
 install_driver() {
-    [[ ! -e $backup ]] || die 'A backup already exists. Choose Start or Uninstall.'
+    local unit
+    [[ ! -e $backup ]] || die 'A backup already exists. Choose Repair service or Uninstall.'
+    [[ ! -e $host/droidloom-gpu-server && ! -e $host/$listener && ! -e $host/$service ]] ||
+        die 'Droidloom is already installed. Remove it with the original installer or Waydroid Helper first.'
+    systemctl --user show-environment >/dev/null || die 'A systemd user session is required.'
+    for unit in "$listener" "$service"; do
+        if systemctl --user cat "$unit" >/dev/null 2>&1; then
+            die "$unit already exists. Remove the existing installation first."
+        fi
+    done
     [[ -c /dev/dma_heap/system ]] || die '/dev/dma_heap/system is missing.'
     choose_gpu
     ensure_manager
@@ -292,23 +307,18 @@ install_driver() {
     if ! apply_install || ! save_systemui_shader_caches "$backup/systemui-cache.before"; then
         die 'Installation was interrupted. Choose Uninstall to restore the backup.'
     fi
-    printf 'Driver installed. Choose Start when you want to use it again.\n'
-    start_driver
+    sudo install -Dm755 "$pkg/host/droidloom-gpu-server" "$host/droidloom-gpu-server"
+    sudo install -m644 "$pkg/host/$listener" "$host/$listener"
+    sed "/^ExecStart=/s/$/ --gpu $pci/" "$pkg/host/$service" > "$backup/$service"
+    sudo install -m644 "$backup/$service" "$host/$service"
+    enable_service
+    printf 'Driver installed. Close this terminal and launch Waydroid normally.\n'
 }
 
-start_driver() {
-    [[ -f $backup/gpu ]] || die 'Choose Install first.'
-    local pci mode configured i
-    pci=$(cat "$backup/gpu")
-    resolve_gpu "$pci" || die "No NVIDIA render node for $pci."
-    [[ -c /dev/dma_heap/system ]] || die '/dev/dma_heap/system is missing.'
-    configured=$(sudo awk -F= '$1 == "gralloc.gbm.device" {print $2}' "$w/waydroid_base.prop")
-    [[ $configured == "$render" ]] || die "Configured render node is $configured, but $pci now uses $render. Uninstall and install again."
-    if session_running; then
-        confirm 'Close the current Android session and start with the packaged driver?' || exit 0
-        stop_android || die 'Waydroid did not stop.'
-    fi
-    ensure_manager
+enable_service() {
+    local mode
+    [[ -f $backup/gpu && -x $host/droidloom-gpu-server && -f $host/$listener && -f $host/$service ]] ||
+        die 'The standalone installation is incomplete. Choose Uninstall and install again.'
     mkdir -p -m 0755 -- "$sockdir"
     mode=$(stat -c %a -- "$sockdir")
     if (( (8#$mode & 0111) != 0111 )); then
@@ -316,38 +326,41 @@ start_driver() {
         chmod a+x -- "$sockdir"
     fi
     [[ -w $sockdir ]] || die "Your desktop user cannot write to $sockdir."
-    rm -f -- "$socket"
-    socket_created=true
-    "$pkg/host/droidloom-gpu-server" --gpu "$pci" --render-node "$render" --socket "$socket" 9>&- &
-    gpu_pid=$!
-    for ((i=0; i<100; i++)); do
-        [[ -S $socket ]] && break
-        kill -0 "$gpu_pid" 2>/dev/null || die 'The GPU server exited during startup.'
-        sleep 0.1
+    systemctl --user link "$host/$service"
+    systemctl --user enable --now "$host/$listener"
+    [[ -S $socket ]] || die "The GPU socket was not created at $socket."
+}
+
+show_status() {
+    if [[ -f $backup/gpu ]]; then
+        printf 'Installed GPU: %s\n' "$(cat "$backup/gpu")"
+    else
+        printf 'No standalone installation found.\n'
+    fi
+    systemctl --user show "$listener" "$service" -p Id -p ActiveState -p SubState -p FragmentPath
+}
+
+disable_service() {
+    local unit path
+    for unit in "$listener" "$service"; do
+        path=$(systemctl --user show -p FragmentPath --value "$unit")
+        if [[ -n $path && $(readlink -f "$path") == "$host/$unit" ]]; then
+            systemctl --user disable --now "$unit"
+        fi
     done
-    [[ -S $socket ]] || die 'The GPU server did not create its socket.'
-    chmod 0666 -- "$socket"
-    open_android
-    wait_for_android || die 'Android did not finish booting. Choose Uninstall to restore the previous driver.'
-    [[ $(android_prop ro.hardware.gralloc) == minigbm_gbm_mesa &&
-        $(android_prop ro.hardware.egl) == angle && $(android_prop ro.hardware.vulkan) == droidloom ]] ||
-        die 'Android did not load the packaged graphics settings. Choose Uninstall to restore the previous driver.'
-    printf 'Waydroid is running. Keep this terminal open. Press Ctrl+C to stop.\n'
-    while kill -0 "$ui_pid" 2>/dev/null && kill -0 "$gpu_pid" 2>/dev/null; do
-        sleep 1
-    done
-    if session_running; then die 'The GPU server or Android window exited unexpectedly.'; fi
+    sudo rm -f -- "$host/$service" "$host/$listener" "$host/droidloom-gpu-server"
 }
 
 uninstall_driver() {
+    local unit
     [[ -d $backup ]] || die "No installer backup at $backup."
     printf 'Restore the Waydroid files saved in %s\n' "$backup"
     confirm 'Restore the saved configuration and close any running Android apps?' || exit 0
     stop_android || die 'Waydroid did not stop.'
+    disable_service
     restore_files &&
         save_systemui_shader_caches "$backup/systemui-cache.after" ||
         die "Restore did not finish. The backup is still at $backup."
-    rm -f -- "$socket"
     if [[ $(cat "$backup/multi_windows.before") == true ]]; then
         ensure_manager
         open_android
@@ -374,17 +387,18 @@ command -v waydroid >/dev/null || die 'Install and initialize Waydroid first.'
     die 'Initialize Waydroid and boot Android successfully before installing this driver.'
 mkdir -p -- "$state"
 exec 9>"$state/lock"
-flock -n 9 || die 'Another installer or packaged GPU server is already running.'
+flock -n 9 || die 'Another installer is already running.'
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' HUP TERM
 
 printf 'Waydroid NVIDIA graphics driver\n'
 PS3='Choose an action: '
-select action in Install Start Uninstall Quit; do
+select action in "Install and enable" Status "Repair service" Uninstall Quit; do
     case $action in
-        Install) sudo -v; install_driver; break ;;
-        Start) sudo -v; start_driver; break ;;
+        "Install and enable") sudo -v; install_driver; break ;;
+        Status) show_status; break ;;
+        "Repair service") enable_service; break ;;
         Uninstall) sudo -v; uninstall_driver; break ;;
         Quit) break ;;
         *) printf 'Enter the number for an action.\n' ;;
