@@ -1,0 +1,59 @@
+From 01bb7ca83e9021148a15e10def6051c6507afce8 Mon Sep 17 00:00:00 2001
+From: Rikka <ayasa0520@gmail.com>
+Date: Sat, 12 Dec 2026 16:49:53 +0800
+Subject: [PATCH] Preserve VRAM for render targets when sparse textures share
+ the heap
+
+A smaller process budget also lowered the reserve for render targets and coarse mips, allowing fine mips to crowd out later allocations. Retain the heap-based floor while limiting it to two thirds of the budget. Keep the existing large-texture threshold where it is higher.
+---
+ runtime/droidloom-gpu-server/src/sparse.rs | 27 ++++++++++++++++++++--
+ 1 file changed, 25 insertions(+), 2 deletions(-)
+
+diff --git a/runtime/droidloom-gpu-server/src/sparse.rs b/runtime/droidloom-gpu-server/src/sparse.rs
+index d63977c..1e71743 100644
+--- a/runtime/droidloom-gpu-server/src/sparse.rs
++++ b/runtime/droidloom-gpu-server/src/sparse.rs
+@@ -127,11 +127,16 @@ pub(super) unsafe fn memory_budget(
+ }
+ 
+ fn required_headroom(capacity: u64, budget: u64, levels: u32, bytes: u64) -> u64 {
+-    if levels == 1 {
++    let required = if levels == 1 {
+         crate::compressed::render_target_reserve(capacity, budget).saturating_add(bytes)
+     } else {
+         crate::compressed::large_texture_headroom(capacity, budget, bytes)
+-    }
++    };
++    // Other clients can shrink the budget without shrinking our render
++    // targets or coarse mips. Keep the heap-based floor for these local
++    // allocations, capped at two thirds of the available budget.
++    let floor = (capacity / 3).min(budget - budget / 3);
++    required.max(floor.saturating_add(bytes))
+ }
+ 
+ fn fine_mips_fit(capacity: u64, budget: u64, usage: u64, levels: u32, bytes: u64) -> bool {
+@@ -1126,6 +1131,24 @@ mod tests {
+         }
+     }
+ 
++    #[test]
++    fn external_pressure_preserves_space_for_local_allocations() {
++        const MIB: u64 = 1024 * 1024;
++        const GIB: u64 = 1024 * MIB;
++        let capacity = 8 * GIB;
++        let budget = 5 * GIB;
++        let bytes = 16 * MIB;
++        let limit = budget - capacity / 3 - bytes;
++        assert!(fine_mips_fit(capacity, budget, limit, 1, bytes));
++        assert!(!fine_mips_fit(capacity, budget, limit + 1, 1, bytes));
++
++        // A small share of a large heap still admits fine mips.
++        let budget = 3 * GIB;
++        assert!(fine_mips_fit(12 * GIB, budget, GIB - bytes, 1, bytes));
++        assert!(!fine_mips_fit(12 * GIB, budget, GIB - bytes + 1, 1, bytes));
++        assert!(fine_mips_fit(12 * GIB, budget, 0, 2, 80 * MIB));
++    }
++
+     #[test]
+     fn fine_mips_can_stay_local_on_eight_gib_with_headroom() {
+         let gib = 1024 * 1024 * 1024;
