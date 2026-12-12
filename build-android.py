@@ -40,6 +40,22 @@ def cpp_flags():
     ]
 
 
+def build_device_init():
+    source = work / "droidloom/android/gpu/waydroid-init"
+    binary = vendor / "bin/droidloom-init"
+    service = vendor / "etc/init/droidloom.rc"
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    service.parent.mkdir(parents=True, exist_ok=True)
+    run(
+        compiler("x86_64"), "-O2", "-Werror", "-Wall", "-Wextra",
+        "-fstack-protector-strong", "-D_FORTIFY_SOURCE=2", "-Wl,-z,max-page-size=16384",
+        "-s", source / "droidloom-init.c", "-o", binary,
+    )
+    binary.chmod(0o755)
+    shutil.copyfile(source / "droidloom.rc", service)
+    service.chmod(0o644)
+
+
 def build_minigbm(abi, lib, gbm_headers):
     sources = minigbm / "gbm_mesa_driver"
     backend = objects / f"{abi}-nvidia.o"
@@ -128,6 +144,7 @@ def build_hwcomposer():
     run(toolchain / "bin/llvm-strip", "--strip-unneeded", output)
 
 
+build_device_init()
 gbm_headers = objects / "mesa"
 gbm_headers.mkdir()
 shutil.copyfile(os.getenv("GBM_HEADER", "/usr/include/gbm.h"), gbm_headers / "gbm.h")

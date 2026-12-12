@@ -74,7 +74,7 @@ cp -a "$work/angle-out/notices" "$pkg/LICENSES/ANGLE"
 mkdir -p "$pkg/source/droidloom"
 install -m644 "$work/upstream-commits.txt" "$pkg/source/upstream-commits.txt"
 tar -C "$work/droidloom" -cf - Cargo.toml Cargo.lock rust-toolchain.toml LICENSE LICENSES THIRD_PARTY.md \
-    android/gpu/droidloom-vulkan graphics/droidloom-gpu-protocol graphics/droidloom-minigbm \
+    android/gpu/droidloom-vulkan android/gpu/waydroid-init graphics/droidloom-gpu-protocol graphics/droidloom-minigbm \
     graphics/droidloom-transport runtime/droidloom-gpu-server tools/droidloom-gpu-gen |
     tar -xf - -C "$pkg/source/droidloom"
 cp -a "$root/patches" "$root/systemd" "$root/build.sh" "$root/build-android.py" "$root/build-angle.py" "$root/verify-overlay.py" \

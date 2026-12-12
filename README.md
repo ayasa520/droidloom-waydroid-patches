@@ -18,6 +18,32 @@ The user socket listens at `%D/waydroid/data/waydroid_tmp/gpu.sock`. The first c
 
 **Status** shows the configured GPU and user units. An active socket with an inactive service is normal before Android connects. **Repair service** registers the existing units again. **Uninstall** removes them and restores the saved configuration and overlay entries. Manage each installation with the tool that installed it. Remove an existing Helper extension before using the standalone installer.
 
+### Android device setup
+
+The standalone installer enables Waydroid overlays and sets three Android properties.
+
+```properties
+ro.hardware.gralloc=minigbm_gbm_mesa
+ro.hardware.egl=angle
+ro.hardware.vulkan=droidloom
+```
+
+Waydroid manages its own device mounts and `gralloc.gbm.device`. Android needs
+`/dev/dma_heap/system` in the container. If upgrading from a standalone
+installation, uninstall it with its original installer first to restore the
+previous device mappings.
+
+At boot, `/vendor/etc/init/droidloom.rc` starts `/vendor/bin/droidloom-init`
+once. It leaves existing DRM render nodes untouched. When no node is mapped,
+it creates a device file only if sysfs exposes a single render node and its
+device number, NVIDIA vendor ID and driver match. With multiple GPUs and no
+existing mapping, the initializer refuses to choose a device.
+
+**Device access.** The new render node is private to the container and has
+mode `0666`. Android processes can access the host DRM driver directly.
+The node has its own permissions and does not inherit the host node’s ACLs.
+Enable this extension only if you accept this access.
+
 ### Waydroid Helper embedded window
 
 Waydroid Helper builds that keep an empty skill indicator on screen can upload a full-size transparent Cairo layer every frame. The optional patch below hides the layer until a skill indicator is visible. The driver installer leaves Waydroid Helper unchanged.

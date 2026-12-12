@@ -4,7 +4,6 @@ set -euo pipefail
 pkg=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 w=/var/lib/waydroid
 overlay="$w/overlay/vendor"
-nodes="$w/lxc/waydroid/config_nodes"
 host="$w/overlay/host"
 service=droidloom-waydroid.service
 listener=droidloom-waydroid.socket
@@ -97,7 +96,7 @@ cleanup() {
 }
 
 resolve_gpu() {
-    local link="/dev/dri/by-path/pci-$1-render"
+    local render link="/dev/dri/by-path/pci-$1-render"
     render=$(readlink -e -- "$link") && [[ -c $render ]] &&
         [[ $(cat "/sys/class/drm/${render##*/}/device/vendor") == 0x10de ]]
 }
@@ -132,22 +131,11 @@ choose_gpu() {
 }
 
 write_config() {
-    local work=$1 node driver
-    local render=$render
-    # The selected NVIDIA GPU runs Vulkan on the host. Reuse a native
-    # Waydroid DRM timeline on desktops with an Intel or AMD render node.
-    while read -r node; do
-        [[ -c $node ]] || continue
-        driver=$(readlink -f "/sys/class/drm/${node##*/}/device/driver")
-        case ${driver##*/} in
-            i915|xe|amdgpu) render=$node; break ;;
-        esac
-    done < <(awk '$1 == "lxc.mount.entry" && $3 ~ /^\/dev\/dri\/renderD[0-9]+$/ && $4 == substr($3,2) {print $3}' "$work/config_nodes")
+    local work=$1
     local -a properties=(
         ro.hardware.gralloc=minigbm_gbm_mesa
         ro.hardware.egl=angle
         ro.hardware.vulkan=droidloom
-        "gralloc.gbm.device=$render"
     )
 
     printf '%s\n' "${properties[@]}" > "$work/properties"
@@ -196,29 +184,17 @@ write_config() {
     awk -F= 'NR==FNR { managed[$1]=1; next } !($1 in managed)' \
         "$work/properties" "$work/waydroid_base.prop" > "$work/new.prop"
     cat "$work/properties" >> "$work/new.prop"
-    awk -v render="$render" '
-        $1 == "lxc.mount.entry" && $2 == "=" {
-            if ($3 == render && $4 == substr(render, 2)) have_render = 1
-            if ($3 == "/dev/dma_heap/system" && $4 == "dev/dma_heap/system") have_dma = 1
-        }
-        { print }
-        END {
-            if (!have_render)
-                print "lxc.mount.entry = " render " " substr(render, 2) " none bind,create=file 0 0"
-            if (!have_dma)
-                print "lxc.mount.entry = /dev/dma_heap/system dev/dma_heap/system none bind,create=file 0 0"
-        }
-    ' "$work/config_nodes" > "$work/new.nodes"
 }
 
 apply_install() {
-    local name
+    local name mode
     while IFS= read -r name; do
-        sudo install -Dm0644 -- "$pkg/guest/vendor/$name" "$overlay/$name" || return 1
+        mode=0644
+        if [[ $name == bin/droidloom-init ]]; then mode=0755; fi
+        sudo install -Dm"$mode" -- "$pkg/guest/vendor/$name" "$overlay/$name" || return 1
     done < "$backup/vendor.list"
     sudo cp "$backup/new.cfg" "$w/waydroid.cfg" &&
-    sudo cp "$backup/new.prop" "$w/waydroid_base.prop" &&
-    sudo cp "$backup/new.nodes" "$nodes"
+    sudo cp "$backup/new.prop" "$w/waydroid_base.prop"
 }
 
 save_systemui_shader_caches() {
@@ -238,8 +214,7 @@ restore_files() {
         sudo rm -f -- "$overlay/$name" || return 1
     done < "$backup/vendor.list"
     sudo tar -C "$overlay" -xpf "$backup/vendor.before.tar" &&
-    sudo cp "$backup/waydroid.cfg" "$backup/waydroid_base.prop" "$w/" &&
-    sudo cp "$backup/config_nodes" "$nodes" || return 1
+    sudo cp "$backup/waydroid.cfg" "$backup/waydroid_base.prop" "$w/" || return 1
     if [[ -f $backup/sockdir.mode ]]; then
         chmod "$(cat "$backup/sockdir.mode")" "$sockdir" || return 1
     fi
@@ -271,6 +246,9 @@ install_driver() {
         die 'This package requires Android 13 with x86_64 and x86 ABIs.'
     [[ $vendor == "$tested_vendor" ]] || die "Vendor build $vendor does not match the packaged display libraries ($tested_vendor). See README.md."
     local lib listing
+    listing=$(sudo -n waydroid shell -- ls /dev/dma_heap/system </dev/null)
+    [[ ${listing%$'\r'} == /dev/dma_heap/system ]] ||
+        die 'Waydroid must expose /dev/dma_heap/system to Android.'
     for lib in libEGL_angle.so libGLESv1_CM_angle.so libGLESv2_angle.so; do
         listing=$(sudo -n waydroid shell -- ls "/vendor/lib/egl/$lib" </dev/null)
         [[ ${listing%$'\r'} == "/vendor/lib/egl/$lib" ]] || die "Missing 32-bit ANGLE library: $lib."
@@ -282,10 +260,13 @@ install_driver() {
     local -a existing=()
     sudo cat "$w/waydroid.cfg" > "$draft/waydroid.cfg"
     sudo cat "$w/waydroid_base.prop" > "$draft/waydroid_base.prop"
-    sudo cat "$nodes" > "$draft/config_nodes"
     printf '%s\n' "$pci" > "$draft/gpu"
     android_prop persist.waydroid.multi_windows > "$draft/multi_windows.before"
-    (cd "$pkg/guest/vendor" && find lib lib64 -type f -name '*.so' -print | LC_ALL=C sort) > "$draft/vendor.list"
+    (
+        cd "$pkg/guest/vendor"
+        printf '%s\n' bin/droidloom-init etc/init/droidloom.rc
+        find lib lib64 -type f -name '*.so' -print | LC_ALL=C sort
+    ) > "$draft/vendor.list"
     sudo mkdir -p "$overlay"
     while IFS= read -r name; do
         if sudo test -e "$overlay/$name" || sudo test -L "$overlay/$name"; then
@@ -383,7 +364,7 @@ fi
 [[ $(uname -m) == x86_64 && -x $pkg/host/droidloom-gpu-server && -d $pkg/guest/vendor ]] ||
     die 'Run the script from the extracted x86_64 package.'
 command -v waydroid >/dev/null || die 'Install and initialize Waydroid first.'
-[[ -f $w/waydroid.cfg && -f $w/waydroid_base.prop && -f $nodes ]] ||
+[[ -f $w/waydroid.cfg && -f $w/waydroid_base.prop ]] ||
     die 'Initialize Waydroid and boot Android successfully before installing this driver.'
 mkdir -p -- "$state"
 exec 9>"$state/lock"

@@ -1,0 +1,123 @@
+diff --git a/android/gpu/waydroid-init/droidloom-init.c b/android/gpu/waydroid-init/droidloom-init.c
+new file mode 100644
+index 0000000..12858e3
+--- /dev/null
++++ b/android/gpu/waydroid-init/droidloom-init.c
+@@ -0,0 +1,102 @@
++// One-shot device setup for the Android 13 Waydroid overlay.
++#include <dirent.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <stdbool.h>
++#include <stdio.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <sys/sysmacros.h>
++#include <sys/system_properties.h>
++#include <unistd.h>
++
++static bool matches(int dir, const char *key, const char *expected) {
++    char value[128];
++    int fd = openat(dir, key, O_RDONLY | O_CLOEXEC);
++    if (fd < 0) return false;
++    ssize_t n = read(fd, value, sizeof value);
++    close(fd);
++    return n == (ssize_t)strlen(expected) && !memcmp(value, expected, n);
++}
++
++// Return the sole render minor, zero for an empty list, or -1 on ambiguity/error.
++// Never choose between GPUs by enumeration order.
++static int render_minor(int dir) {
++    DIR *d = fdopendir(dup(dir));
++    if (!d) return -1;
++    int minor = 0;
++    for (;;) {
++        errno = 0;
++        struct dirent *entry = readdir(d);
++        if (!entry) {
++            if (errno) minor = -1;
++            break;
++        }
++        const char *name = entry->d_name;
++        if (strncmp(name, "renderD", 7)) continue;
++        unsigned id;
++        char canonical[32];
++        if (minor || sscanf(name + 7, "%3u", &id) != 1 || id < 128 || id > 191) {
++            minor = -1;
++            break;
++        }
++        snprintf(canonical, sizeof canonical, "renderD%u", id);
++        if (strcmp(name, canonical)) {
++            minor = -1;
++            break;
++        }
++        minor = (int)id;
++    }
++    closedir(d);
++    return minor;
++}
++
++int main(void) {
++    char prop[PROP_VALUE_MAX], name[32], dev[32];
++    if (__system_property_get("ro.hardware.vulkan", prop) <= 0 || strcmp(prop, "droidloom")) return 10;
++    if (__system_property_get("ro.hardware.gralloc", prop) <= 0 || strcmp(prop, "minigbm_gbm_mesa")) return 11;
++
++    const int opts = O_DIRECTORY | O_CLOEXEC | O_RDONLY | O_NOFOLLOW;
++    int devdir = open("/dev", opts);
++    if (devdir < 0) return 14;
++    int dri = openat(devdir, "dri", opts);
++    if (dri >= 0) {
++        int id = render_minor(dri);
++        if (id < 0) return 16;
++        if (id) {
++            // Waydroid already supplied a node. Leave ownership and permissions intact.
++            snprintf(name, sizeof name, "renderD%d", id);
++            struct stat st;
++            if (fstatat(dri, name, &st, AT_SYMLINK_NOFOLLOW) ||
++                !S_ISCHR(st.st_mode) || st.st_rdev != makedev(226, id)) return 15;
++            return 0;
++        }
++    } else if (errno != ENOENT) return 17;
++
++    // Only create a node if sysfs identifies a single NVIDIA render device.
++    int drm = open("/sys/class/drm", opts);
++    if (drm < 0) return 18;
++    int id = render_minor(drm);
++    if (id <= 0) return 18;
++    snprintf(name, sizeof name, "renderD%d", id);
++    snprintf(dev, sizeof dev, "226:%d\n", id);
++    int node = openat(drm, name, O_DIRECTORY | O_CLOEXEC | O_RDONLY);
++    if (node < 0 || !matches(node, "dev", dev)) return 19;
++    if (!matches(node, "device/vendor", "0x10de\n")) return 20;
++    char driver[256];
++    ssize_t len = readlinkat(node, "device/driver", driver, sizeof driver - 1);
++    if (len <= 0 || len >= (ssize_t)sizeof driver - 1) return 21;
++    driver[len] = 0;
++    if (!strrchr(driver, '/') || strcmp(strrchr(driver, '/') + 1, "nvidia")) return 22;
++
++    umask(0);
++    if (dri < 0) {
++        if (mkdirat(devdir, "dri", 0755)) return 23;
++        dri = openat(devdir, "dri", opts);
++        if (dri < 0) return 24;
++    }
++    struct stat st;
++    if (fstat(dri, &st) || st.st_uid != 0 || (st.st_mode & 0022)) return 25;
++    if (mknodat(dri, name, S_IFCHR | 0666, makedev(226, id))) return 26;
++    return 0;
++}
+diff --git a/android/gpu/waydroid-init/droidloom.rc b/android/gpu/waydroid-init/droidloom.rc
+new file mode 100644
+index 0000000..2d17fe9
+--- /dev/null
++++ b/android/gpu/waydroid-init/droidloom.rc
+@@ -0,0 +1,9 @@
++service droidloom-init /vendor/bin/droidloom-init
++    user root
++    group graphics
++    capabilities MKNOD
++    disabled
++    oneshot
++
++on init && property:ro.hardware.vulkan=droidloom && property:ro.hardware.gralloc=minigbm_gbm_mesa
++    exec_start droidloom-init
