@@ -14,6 +14,16 @@ bash install.sh
 
 Choose **Install** from a terminal in the Wayland session. Keep the terminal open while using Waydroid. **Start** starts another session. **Uninstall** restores the saved configuration and overlay entries.
 
+### Waydroid Helper embedded window
+
+Waydroid Helper builds that keep an empty skill indicator on screen can upload a full-size transparent Cairo layer every frame. The optional patch below hides the layer until a skill indicator is visible. The driver installer leaves Waydroid Helper unchanged.
+
+To build Waydroid Helper with this fix, run the command from the extracted driver directory, then rebuild and install Waydroid Helper from its source tree. The patch targets the `perf/key-mapping` branch at `fad67c6adb04`.
+
+```sh
+git -C /path/to/waydroid-helper apply "$PWD/source/patches/waydroid-helper/0001-Hide-the-empty-circle-overlay.patch"
+```
+
 ## Build
 
 From the project root, run `./build.sh`. It fetches the selected upstream commits, applies the patch series, builds the driver and writes `dist/waydroid-nvidia-android13-x86_64.tar.gz`. It records the resolved commits in `source/upstream-commits.txt` inside the archive.
