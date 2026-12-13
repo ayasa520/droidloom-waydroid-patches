@@ -4,7 +4,7 @@ This project builds an installable Waydroid driver package from upstream Droidlo
 
 ## Install
 
-The archive targets Waydroid Android 13 x86_64 with the x86 ABI enabled, vendor build `eng.aleast.20261022.130727`, and a Wayland desktop with an NVIDIA GPU. Testing has focused on desktops driven directly by NVIDIA. On mixed-GPU systems, Android can reuse an existing Intel or AMD render node for synchronization while the host runs Vulkan on NVIDIA. Cross-GPU presentation is experimental. The installer supplies the 32-bit and 64-bit GBM wrappers, the 64-bit `libminigbm_gralloc_gbm_mesa.so` allocator library, 64-bit ANGLE, `hwcomposer.waydroid.so` and the Droidloom Vulkan HAL. It checks the vendor build before installing.
+The archive targets Waydroid Android 13 x86_64 with the x86 ABI enabled, vendor build `eng.aleast.20261022.130727`, and a Wayland desktop with an NVIDIA GPU. Testing has focused on desktops driven directly by NVIDIA. On mixed-GPU systems, Android can reuse an existing Intel or AMD render node for synchronization while the host runs Vulkan on NVIDIA. Cross-GPU presentation is experimental. The installer supplies the 32-bit and 64-bit GBM wrappers, the 64-bit `libminigbm_gralloc_gbm_mesa.so` allocator library, 64-bit ANGLE, `hwcomposer.waydroid.so` and the Droidloom Vulkan HAL.
 
 ```sh
 tar -xzf waydroid-nvidia-android13-x86_64.tar.gz
@@ -12,7 +12,15 @@ cd waydroid-nvidia-android13-x86_64
 bash install.sh
 ```
 
-Choose **Install and enable** from a terminal in your Wayland session. The installer requires a systemd user session. It installs the GPU server and both user units under `/var/lib/waydroid/overlay/host/`. After installation you can close the terminal and launch Waydroid from your desktop. No Helper process is required.
+Choose **Install and enable** from a terminal in your Wayland session. After GPU selection, the installer asks whether to run compatibility checks.
+
+- Press **Enter** to check the Android version, ABIs, vendor build, 32-bit ANGLE libraries and DMA heap access. The installer uses the running Waydroid session or starts one in the background without opening the Android window.
+- Enter **n** to skip the checks without starting Waydroid. You still need to confirm installation.
+- If checks fail or Android cannot start, review the errors. Press **Enter** to cancel or enter **y** at **Force installation anyway?** to proceed. An incompatible driver can prevent Android from starting.
+
+Save any work in Android before confirming. The installer backs up your files and stops any running session before writing the driver. Cancelling closes only a session the installer started. After successful checks, the installer saves the multi-window setting and switches to single-window mode. Skipping checks or forcing installation leaves that setting unchanged.
+
+Wait for **Driver installed** in the terminal before launching Waydroid from your desktop. The installer requires a systemd user session and installs the GPU server and both user units under `/var/lib/waydroid/overlay/host/`. No Helper process is required.
 
 The user socket listens at `%D/waydroid/data/waydroid_tmp/gpu.sock`. The first connection starts the GPU server. On a new Waydroid session the server reads the Wayland socket mounted in `config_session` to query the receiving compositor's DMA-BUF formats. If the socket cannot be queried, the server offers linear buffers.
 

@@ -15,18 +15,25 @@ backup="$state/backup"
 tested_vendor=eng.aleast.20261022.130727
 
 manager_pid=
-ui_pid=
+session_pid=
 draft=
 
 die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
 
 confirm() {
-    local answer
-    read -r -p "$1 [y/N] " answer && [[ $answer == [yY] || $answer == [yY][eE][sS] ]]
+    local answer default=${2:-n} choices=y/N
+    if [[ $default == y ]]; then choices=Y/n; fi
+    while read -r -p "$1 [$choices] " answer; do
+        case ${answer:-$default} in
+            [yY]|[yY][eE][sS]) return 0 ;;
+            [nN]|[nN][oO]) return 1 ;;
+        esac
+    done
+    exit 0
 }
 
-session_running() {
-    LC_ALL=C waydroid status | grep -Eq '^Session:[[:space:]]+RUNNING$'
+session_is() {
+    LC_ALL=C waydroid status | grep -Eq "^Session:[[:space:]]+$1$"
 }
 
 manager_running() {
@@ -48,21 +55,21 @@ ensure_manager() {
         kill -0 "$manager_pid" 2>/dev/null || break
         sleep 0.2
     done
-    die 'The Waydroid container manager did not start.'
+    return 1
 }
 
-open_android() {
-    waydroid show-full-ui </dev/null 9>&- &
-    ui_pid=$!
+start_background_session() {
+    waydroid session start </dev/null 9>&- &
+    session_pid=$!
 }
 
 wait_for_android() {
     local i
     for ((i=0; i<90; i++)); do
-        if session_running && [[ $(android_prop sys.boot_completed 2>/dev/null) == 1 ]]; then
+        if session_is RUNNING && [[ $(android_prop sys.boot_completed 2>/dev/null) == 1 ]]; then
             return 0
         fi
-        if [[ -n $ui_pid ]] && ! kill -0 "$ui_pid" 2>/dev/null; then
+        if [[ -n $session_pid ]] && ! kill -0 "$session_pid" 2>/dev/null; then
             return 1
         fi
         sleep 1
@@ -72,12 +79,13 @@ wait_for_android() {
 
 stop_android() {
     local i
+    if [[ -z $session_pid ]] && session_is STOPPED; then return 0; fi
     waydroid session stop || true
     for ((i=0; i<50; i++)); do
-        if ! session_running; then
-            if [[ -n $ui_pid ]]; then
-                kill "$ui_pid" 2>/dev/null || true
-                ui_pid=
+        if session_is STOPPED; then
+            if [[ -n $session_pid ]]; then
+                kill "$session_pid" 2>/dev/null || true
+                session_pid=
             fi
             return 0
         fi
@@ -87,9 +95,9 @@ stop_android() {
 }
 
 cleanup() {
-    if [[ -n $ui_pid ]]; then
+    if [[ -n $session_pid ]]; then
         waydroid session stop || true
-        kill "$ui_pid" 2>/dev/null || true
+        kill "$session_pid" 2>/dev/null || true
     fi
     if [[ -n $manager_pid ]]; then kill "$manager_pid" 2>/dev/null || true; fi
     if [[ -n $draft && -d $draft ]]; then rm -r -- "$draft"; fi
@@ -220,8 +228,50 @@ restore_files() {
     fi
 }
 
+check_compatibility() {
+    local sdk abi vendor path listing failed=0
+    if [[ ! -c /dev/dma_heap/system ]]; then
+        printf 'Missing /dev/dma_heap/system on the host.\n' >&2
+        failed=1
+    fi
+    if session_is RUNNING; then
+        printf 'Checking Android compatibility in the running Waydroid session...\n'
+    else
+        printf 'Starting Waydroid in the background to check Android compatibility...\n'
+        if ! ensure_manager; then
+            printf 'The Waydroid container manager did not start.\n' >&2
+            return 1
+        fi
+        start_background_session
+    fi
+    if ! wait_for_android; then
+        printf 'Android did not finish starting. Could not check the image.\n' >&2
+        return 1
+    fi
+
+    if ! sdk=$(android_prop ro.build.version.sdk) || [[ $sdk != 33 ]]; then
+        printf 'Expected Android 13 (SDK 33), found SDK %s.\n' "${sdk:-unknown}" >&2
+        failed=1
+    fi
+    if ! abi=$(android_prop ro.product.cpu.abilist) || [[ ,$abi, != *,x86_64,* || ,$abi, != *,x86,* ]]; then
+        printf 'Expected both x86_64 and x86 ABIs, found %s.\n' "${abi:-unknown}" >&2
+        failed=1
+    fi
+    if ! vendor=$(android_prop ro.vendor.build.version.incremental) || [[ $vendor != "$tested_vendor" ]]; then
+        printf 'Expected vendor build %s, found %s.\n' "$tested_vendor" "${vendor:-unknown}" >&2
+        failed=1
+    fi
+    for path in /dev/dma_heap/system /vendor/lib/egl/{libEGL_angle,libGLESv1_CM_angle,libGLESv2_angle}.so; do
+        if ! listing=$(sudo -n waydroid shell -- ls "$path" </dev/null) || [[ ${listing%$'\r'} != "$path" ]]; then
+            printf 'Missing or inaccessible in Android: %s\n' "$path" >&2
+            failed=1
+        fi
+    done
+    return "$failed"
+}
+
 install_driver() {
-    local unit
+    local unit checks_passed=false prompt='Install the driver now?'
     [[ ! -e $backup ]] || die 'A backup already exists. Choose Repair service or Uninstall.'
     [[ ! -e $host/droidloom-gpu-server && ! -e $host/$listener && ! -e $host/$service ]] ||
         die 'Droidloom is already installed. Remove it with the original installer or Waydroid Helper first.'
@@ -231,29 +281,24 @@ install_driver() {
             die "$unit already exists. Remove the existing installation first."
         fi
     done
-    [[ -c /dev/dma_heap/system ]] || die '/dev/dma_heap/system is missing.'
     choose_gpu
-    ensure_manager
-    if ! session_running; then
-        printf 'Starting your current Waydroid installation to check the Android image.\n'
-        open_android
+
+    if confirm 'Run compatibility checks (may start Waydroid in the background)?' y; then
+        if check_compatibility; then
+            printf 'Compatibility checks passed.\n'
+            checks_passed=true
+        else
+            printf 'Compatibility checks failed.\n' >&2
+            prompt='Force installation anyway?'
+        fi
+    else
+        printf 'Compatibility checks skipped.\n'
     fi
-    wait_for_android || die 'Start a working Waydroid session before installing.'
-    local vendor abi
-    vendor=$(android_prop ro.vendor.build.version.incremental)
-    abi=$(android_prop ro.product.cpu.abilist)
-    [[ $(android_prop ro.build.version.sdk) == 33 && ",$abi," == *,x86_64,* && ",$abi," == *,x86,* ]] ||
-        die 'This package requires Android 13 with x86_64 and x86 ABIs.'
-    [[ $vendor == "$tested_vendor" ]] || die "Vendor build $vendor does not match the packaged display libraries ($tested_vendor). See README.md."
-    local lib listing
-    listing=$(sudo -n waydroid shell -- ls /dev/dma_heap/system </dev/null)
-    [[ ${listing%$'\r'} == /dev/dma_heap/system ]] ||
-        die 'Waydroid must expose /dev/dma_heap/system to Android.'
-    for lib in libEGL_angle.so libGLESv1_CM_angle.so libGLESv2_angle.so; do
-        listing=$(sudo -n waydroid shell -- ls "/vendor/lib/egl/$lib" </dev/null)
-        [[ ${listing%$'\r'} == "/vendor/lib/egl/$lib" ]] || die "Missing 32-bit ANGLE library: $lib."
-    done
-    confirm 'Save your work in Android. Stop Waydroid and install the driver now?' || exit 0
+    if [[ $checks_passed == false ]]; then
+        printf 'An incompatible driver may prevent Android from starting. Multi-window settings will stay unchanged.\n' >&2
+    fi
+    printf 'Installation will stop any running Waydroid session. Save your work in Android first.\n'
+    confirm "$prompt" || exit 0
 
     draft=$(mktemp -d "$state/backup.XXXXXXXX")
     local name
@@ -261,7 +306,11 @@ install_driver() {
     sudo cat "$w/waydroid.cfg" > "$draft/waydroid.cfg"
     sudo cat "$w/waydroid_base.prop" > "$draft/waydroid_base.prop"
     printf '%s\n' "$pci" > "$draft/gpu"
-    android_prop persist.waydroid.multi_windows > "$draft/multi_windows.before"
+    if [[ $checks_passed == true ]]; then
+        android_prop persist.waydroid.multi_windows > "$draft/multi_windows.before"
+    else
+        : > "$draft/multi_windows.before"
+    fi
     (
         cd "$pkg/guest/vendor"
         printf '%s\n' bin/droidloom-init etc/init/droidloom.rc
@@ -324,27 +373,29 @@ show_status() {
 disable_service() {
     local unit path
     for unit in "$listener" "$service"; do
-        path=$(systemctl --user show -p FragmentPath --value "$unit")
+        path=$(systemctl --user show -p FragmentPath --value "$unit") || return 1
         if [[ -n $path && $(readlink -f "$path") == "$host/$unit" ]]; then
-            systemctl --user disable --now "$unit"
+            # Disabling a linked unit can remove its only name before --now stops it.
+            systemctl --user stop "$unit" || return 1
+            systemctl --user disable "$unit" || return 1
         fi
     done
     sudo rm -f -- "$host/$service" "$host/$listener" "$host/droidloom-gpu-server"
 }
 
 uninstall_driver() {
-    local unit
     [[ -d $backup ]] || die "No installer backup at $backup."
     printf 'Restore the Waydroid files saved in %s\n' "$backup"
     confirm 'Restore the saved configuration and close any running Android apps?' || exit 0
     stop_android || die 'Waydroid did not stop.'
-    disable_service
-    restore_files &&
+    disable_service &&
+        restore_files &&
         save_systemui_shader_caches "$backup/systemui-cache.after" ||
         die "Restore did not finish. The backup is still at $backup."
     if [[ $(cat "$backup/multi_windows.before") == true ]]; then
-        ensure_manager
-        open_android
+        ensure_manager || die 'Files restored. The Waydroid container manager did not start.'
+        printf 'Starting Waydroid in the background to restore multi-window mode...\n'
+        start_background_session
         wait_for_android || die 'Files restored. Start Android and run: waydroid prop set persist.waydroid.multi_windows true'
         waydroid prop set persist.waydroid.multi_windows true
         [[ $(android_prop persist.waydroid.multi_windows) == true ]] ||
