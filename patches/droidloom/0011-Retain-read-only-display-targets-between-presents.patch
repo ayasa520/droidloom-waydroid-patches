@@ -1,0 +1,207 @@
+diff --git a/android/gpu/droidloom-vulkan/src/android.rs b/android/gpu/droidloom-vulkan/src/android.rs
+index 84278fe..dbef640 100644
+--- a/android/gpu/droidloom-vulkan/src/android.rs
++++ b/android/gpu/droidloom-vulkan/src/android.rs
+@@ -65,6 +65,8 @@ pub struct Gralloc {
+     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+     pub fourcc: u32,
+     pub modifier: u64,
++    #[cfg(target_os = "android")]
++    pub android_usage: u64,
+     /// Where each plane lies in the DMA-BUF. Every plane descriptor is the
+     /// same DMA-BUF.
+     pub planes: [VkSubresourceLayout; MAX_PLANES],
+@@ -89,6 +91,8 @@ pub unsafe fn gralloc(handle: *const NativeHandle) -> Gralloc {
+         }
+         Gralloc {
+             fd: *data,
++            #[cfg(target_os = "android")]
++            android_usage: buffer.android_usage,
+             fourcc: buffer.buffer.format.fourcc,
+             modifier: buffer.buffer.format.modifier,
+             planes,
+diff --git a/android/gpu/droidloom-vulkan/src/hardware_buffer.rs b/android/gpu/droidloom-vulkan/src/hardware_buffer.rs
+index e616ed9..d9a0467 100644
+--- a/android/gpu/droidloom-vulkan/src/hardware_buffer.rs
++++ b/android/gpu/droidloom-vulkan/src/hardware_buffer.rs
+@@ -698,7 +698,15 @@ pub unsafe fn import(
+         let rest = if deferred.formats.is_empty() { core::ptr::null() } else { (&raw const deferred.list).cast() };
+         let mut created = MaybeUninit::uninit();
+         let create = DmaBufImage::build(&mut created, &deferred.info, rest, &buffer, false);
+-        crate::manual::send_image(device, create, image);
++        // FramebufferSurface is a GPU producer with a read-only display
++        // consumer. Never infer this from a buffer's size or pixel format.
++        const HW_FB: u64 = 0x1000;
++        const HW_RENDER: u64 = 0x200;
++        const HW_COMPOSER: u64 = 0x800;
++        const SW_WRITE_MASK: u64 = 0xf0;
++        let target = HW_FB | HW_RENDER | HW_COMPOSER;
++        let client_target = !export && buffer.modifier == 0 && buffer.android_usage & (target | SW_WRITE_MASK) == target;
++        crate::manual::send_image_with_target(device, create, image, client_target);
+         let import = out.write(Import {
+             info: *info,
+             // An import keeps the application's chain, whose AHardwareBuffer
+diff --git a/android/gpu/droidloom-vulkan/src/manual.rs b/android/gpu/droidloom-vulkan/src/manual.rs
+index e129bb1..85f99b1 100644
+--- a/android/gpu/droidloom-vulkan/src/manual.rs
++++ b/android/gpu/droidloom-vulkan/src/manual.rs
+@@ -1089,13 +1089,20 @@ pub unsafe extern "system" fn vkCreateSamplerYcbcrConversion(
+ }
+ 
+ pub unsafe fn send_image(device: VkDevice, info: *const VkImageCreateInfo, id: u64) {
++    unsafe { send_image_with_target(device, info, id, false) }
++}
++
++pub unsafe fn send_image_with_target(device: VkDevice, info: *const VkImageCreateInfo, id: u64, client_target: bool) {
++    use droidloom_gpu_protocol::layout::CreateImage;
+     let ids = [id];
+     let mut outs = [0i64; 1];
+-    let frame_size = 8 + size_of::<frame::vkCreateImage>();
++    let frame_size = 8 + size_of::<CreateImage>();
+     let mut m = rt::Measure::new(frame_size);
+     body_vkCreateImage(&mut m, &ids, &mut outs, device, info, core::ptr::null(), core::ptr::null_mut());
+     let mut ring = rt::ring();
+     let rec = ring.reserve(op::vkCreateImage, m.size());
++    // The generated body fills the prefix. Both passes reserve the full frame.
++    unsafe { (*rec.add(8).cast::<CreateImage>()).client_target = u64::from(client_target) };
+     let mut w = rt::Write::new(rec, frame_size);
+     body_vkCreateImage(&mut w, &ids, &mut outs, device, info, core::ptr::null(), core::ptr::null_mut());
+     ring.publish(false);
+diff --git a/graphics/droidloom-gpu-protocol/src/layout.rs b/graphics/droidloom-gpu-protocol/src/layout.rs
+index 843a86d..7046ddc 100644
+--- a/graphics/droidloom-gpu-protocol/src/layout.rs
++++ b/graphics/droidloom-gpu-protocol/src/layout.rs
+@@ -77,6 +77,16 @@ pub struct Control {
+     pub client_waiters: Line,
+ }
+ 
++/// Manual vkCreateImage adds one word before the variable-length payload.
++/// Only imported Android client targets have a read-only external consumer.
++#[repr(C)]
++pub struct CreateImage {
++    /// Generated prefix at its usual offset.
++    pub frame: crate::generated::frame::vkCreateImage,
++    /// One for a linear display target imported by the Android compositor.
++    pub client_target: u64,
++}
++
+ /// The opening exchange on the socket.
+ #[repr(C)]
+ #[derive(Clone, Copy)]
+diff --git a/runtime/droidloom-gpu-server/src/manual.rs b/runtime/droidloom-gpu-server/src/manual.rs
+index 9c46211..94fca18 100644
+--- a/runtime/droidloom-gpu-server/src/manual.rs
++++ b/runtime/droidloom-gpu-server/src/manual.rs
+@@ -1210,7 +1210,8 @@ pub use crate::compressed::{
+ /// drawn into go through a shadow (shadow.rs); one in VRAM is the image.
+ pub unsafe fn h_vkCreateImage(s: &mut Server, record: *mut u8) -> *mut u8 {
+     unsafe {
+-        let f = record.add(8).cast::<frame::vkCreateImage>();
++        let create = record.add(8).cast::<droidloom_gpu_protocol::layout::CreateImage>();
++        let f = &raw const (*create).frame;
+         let device = s.h((*f).device) as usize;
+         let info: *mut VkImageCreateInfo = rt::at(record, (*f).pCreateInfo);
+         patch_VkImageCreateInfo(s, record, info);
+@@ -1240,7 +1241,10 @@ pub unsafe fn h_vkCreateImage(s: &mut Server, record: *mut u8) -> *mut u8 {
+                 image
+             }
+             None if crate::shadow::wanted_yuv(&*info) => crate::shadow::create_yuv(s, device, info),
+-            None if crate::shadow::wanted_foreign(&*info) => crate::shadow::create_foreign(s, device, info),
++            None if crate::shadow::wanted_foreign(&*info) => {
++                let client_target = s.private_layers && (*create).client_target == 1;
++                crate::shadow::create_foreign(s, device, info, client_target)
++            }
+             None => match crate::compressed::format((*info).format) {
+                 Some(format) => crate::compressed::create(s, device, info, format, (*f).pImage),
+                 None => {
+diff --git a/runtime/droidloom-gpu-server/src/shadow.rs b/runtime/droidloom-gpu-server/src/shadow.rs
+index 99efdc8..e6c16e2 100644
+--- a/runtime/droidloom-gpu-server/src/shadow.rs
++++ b/runtime/droidloom-gpu-server/src/shadow.rs
+@@ -42,6 +42,7 @@ const PLANE_0: u32 = 0x10;
+ 
+ const UNDEFINED: i32 = 0;
+ const GENERAL: i32 = 1;
++const COLOR_ATTACHMENT_OPTIMAL: i32 = 2;
+ const TRANSFER_SRC_OPTIMAL: i32 = 6;
+ const TRANSFER_DST_OPTIMAL: i32 = 7;
+ const PRESENT_SRC: i32 = 1000001002;
+@@ -96,6 +97,9 @@ pub struct Foreign {
+     extent: VkExtent3D,
+     levels: u32,
+     layers: u32,
++    /// For single-producer display targets only, remember a matching
++    /// release so the first acquire takes the normal import path.
++    retained: Option<core::cell::Cell<bool>>,
+     /// A YUV image's planes after the first, which is `buffer`.
+     planes: Vec<Plane>,
+ }
+@@ -164,7 +168,7 @@ pub unsafe fn wanted_foreign(info: &VkImageCreateInfo) -> bool {
+ 
+ /// Create an AHardwareBuffer image: the buffer as a linear image the
+ /// application's memory goes to, the image it sees optimal in VRAM.
+-pub unsafe fn create_foreign(s: &mut Server, device: usize, info: *mut VkImageCreateInfo) -> VkImage {
++pub unsafe fn create_foreign(s: &mut Server, device: usize, info: *mut VkImageCreateInfo, client_target: bool) -> VkImage {
+     unsafe {
+         let usage = (*info).usage;
+         (*info).usage = TRANSFER_SRC | TRANSFER_DST;
+@@ -176,7 +180,9 @@ pub unsafe fn create_foreign(s: &mut Server, device: usize, info: *mut VkImageCr
+         (*info).tiling = OPTIMAL;
+         let image = crate::manual::create_image(s, device, info);
+         let memory = local_memory(s, device, image);
+-        let foreign = Foreign { buffer, memory, extent: (*info).extent, levels: (*info).mipLevels, layers: (*info).arrayLayers, planes: Vec::new() };
++        let retain = client_target && usage & COLOR_ATTACHMENT != 0 && (*info).mipLevels == 1 && (*info).arrayLayers == 1 && (*info).extent.depth == 1;
++        let retained = retain.then(|| core::cell::Cell::new(false));
++        let foreign = Foreign { buffer, memory, retained, extent: (*info).extent, levels: (*info).mipLevels, layers: (*info).arrayLayers, planes: Vec::new() };
+         s.foreign.insert(image, foreign);
+         image
+     }
+@@ -227,7 +233,7 @@ pub unsafe fn create_yuv(s: &mut Server, device: usize, info: *mut VkImageCreate
+         let image = crate::manual::create_image(s, device, info);
+         let memory = local_memory(s, device, image);
+         let buffer = planes.remove(0).image;
+-        let foreign = Foreign { buffer, memory, extent, levels: 1, layers: 1, planes };
++        let foreign = Foreign { buffer, memory, retained: None, extent, levels: 1, layers: 1, planes };
+         s.foreign.insert(image, foreign);
+         image
+     }
+@@ -558,7 +564,7 @@ pub unsafe fn h_vkCmdPipelineBarrier2(s: &mut Server, record: *mut u8) -> *mut u
+ }
+ 
+ /// The application's barrier `app` hands an AHardwareBuffer image to or
+-/// takes it from outside the device. Taking it copies the buffer into the
++/// takes it from outside the device. Normally taking it copies the buffer into the
+ /// image, even from UNDEFINED: Chromium takes buffers GL drew that way,
+ /// and drivers whose image is the buffer keep its content. Handing it
+ /// copies the image into the buffer, unless it comes from UNDEFINED. The
+@@ -601,7 +607,15 @@ unsafe fn hand_over(s: &Server, v2: bool, app: &VkImageMemoryBarrier2) {
+         let read = (u64::from(TRANSFER), u64::from(TRANSFER_READ));
+         let write = (u64::from(TRANSFER), u64::from(TRANSFER_WRITE));
+         let (src, dst) = (TRANSFER_SRC_OPTIMAL, TRANSFER_DST_OPTIMAL);
+-        if outside(app.srcQueueFamilyIndex) {
++        // SurfaceFlinger is the only producer. Wayland reads the linear
++        // display buffer and returns it unchanged. Keep its optimal image
++        // for partial redraws. Ownership and acquire waits still apply.
++        let retain = foreign.retained.is_some() && app.dstQueueFamilyIndex == QUEUE_FAMILY_FOREIGN && app.oldLayout == COLOR_ATTACHMENT_OPTIMAL && app.newLayout == GENERAL;
++        let reused = foreign.retained.as_ref().is_some_and(|ready| ready.replace(retain));
++        if reused && app.srcQueueFamilyIndex == QUEUE_FAMILY_FOREIGN && app.oldLayout == GENERAL && app.newLayout == COLOR_ATTACHMENT_OPTIMAL {
++            let previous = (u64::from(ALL_COMMANDS), u64::from(MEMORY_WRITE));
++            emit(&s.fns, s.cb, v2, &[buffer(GENERAL, GENERAL, after, read), image(GENERAL, app.newLayout, previous, to)]);
++        } else if outside(app.srcQueueFamilyIndex) {
+             emit(&s.fns, s.cb, v2, &[buffer(app.oldLayout, src, after, read), image(UNDEFINED, dst, after, write)]);
+             copy(&s.fns, s.cb, foreign, range, foreign.buffer, app.image);
+             emit(&s.fns, s.cb, v2, &[image(dst, app.newLayout, write, to)]);
+@@ -610,7 +624,12 @@ unsafe fn hand_over(s: &Server, v2: bool, app: &VkImageMemoryBarrier2) {
+         } else {
+             emit(&s.fns, s.cb, v2, &[image(app.oldLayout, src, after, read), buffer(UNDEFINED, dst, after, write)]);
+             copy(&s.fns, s.cb, foreign, range, app.image, foreign.buffer);
+-            emit(&s.fns, s.cb, v2, &[buffer(dst, app.newLayout, write, to)]);
++            let release = buffer(dst, app.newLayout, write, to);
++            if retain {
++                emit(&s.fns, s.cb, v2, &[release, image(src, GENERAL, read, to)]);
++            } else {
++                emit(&s.fns, s.cb, v2, &[release]);
++            }
+         }
+     }
+ }

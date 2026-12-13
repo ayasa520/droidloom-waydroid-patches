@@ -82,6 +82,64 @@ def build_minigbm(abi, lib, gbm_headers):
     )
 
 
+def build_gralloc(gbm_headers):
+    # Android 13 x86_64 runs the allocator in a 64-bit service. The mapper
+    # and native handle ABI are unchanged, including for 32-bit applications.
+    for name in ("xf86drm.h", "xf86drmMode.h"):
+        shutil.copyfile(Path(os.getenv("LIBDRM_INCLUDE", "/usr/include")) / name, gbm_headers / name)
+    includes = """
+        system/logging/liblog/include_vndk system/core/libcutils/include system/core/libsync/include
+        system/core/libsystem/include hardware/libhardware/include frameworks/native/libs/nativewindow/include
+        frameworks/native/libs/nativebase/include frameworks/native/libs/arect/include
+        frameworks/native/libs/nativewindow/include/vndk
+    """
+    flags = [
+        "-O2", "-fPIC", "-fno-strict-aliasing", "-fno-common", "-DNDEBUG", "-D_GNU_SOURCE",
+        "-D_FILE_OFFSET_BITS=64", "-DANDROID_API_LEVEL=33", "-DDRV_EXTERNAL", "-DANDROID",
+        "-D__ANDROID_VNDK__", "-Wno-deprecated-declarations",
+        *[f"-I{headers / path}" for path in includes.split()],
+        f"-I{minigbm}", f"-I{gbm_headers}", "-I" + os.getenv("LIBDRM_UAPI", "/usr/include/libdrm"),
+    ]
+    # Android.bp (minigbm_core_files, minigbm_gralloc_common_files)
+    # and gbm_mesa_driver/Android.bp (libminigbm_gralloc_gbm_mesa).
+    files = """
+        drv.c drv_helpers.c drv_array_helpers.c dumb_driver.c amdgpu.c i915.c mediatek.c
+        msm.c rockchip.c vc4.c virtgpu.c virtgpu_cross_domain.c virtgpu_virgl.c
+        cros_gralloc/cros_gralloc_buffer.cc cros_gralloc/cros_gralloc_driver.cc
+        cros_gralloc/cros_gralloc_helpers.cc gbm_mesa_driver/gbm_mesa_driver.cpp
+        gbm_mesa_driver/gbm_mesa_internals.cpp
+    """
+
+    def compile_object(name):
+        source = minigbm / name
+        output = objects / f"gralloc-{source.stem}.o"
+        cxx = source.suffix != ".c"
+        language_flags = ["-std=gnu++17", *cpp_flags()] if cxx else []
+        run(compiler("x86_64", cxx), *flags, *language_flags, "-c", source, "-o", output)
+        return output
+
+    with ThreadPoolExecutor(max_workers=int(os.getenv("CARGO_BUILD_JOBS", "2"))) as pool:
+        built = list(pool.map(compile_object, files.split()))
+    target = vendor / "lib64/libminigbm_gralloc_gbm_mesa.so"
+    libdirs = image_library_dirs("lib64")
+    run(
+        compiler("x86_64", True), "-shared", "-nostdlib++",
+        f"-Wl,-z,defs,-z,relro,-z,now,-z,max-page-size=16384,--build-id=sha1,-soname,{target.name}",
+        "-o", target, *built, *[f"-L{path}" for path in libdirs],
+        "-lcutils", "-ldrm", "-lnativewindow", "-lsync", "-llog", "-lc++", "-lm", "-ldl",
+    )
+    run(toolchain / "bin/llvm-strip", "--strip-unneeded", target)
+
+    def exports(library):
+        symbols = subprocess.check_output(["readelf", "-W", "--dyn-syms", library], text=True)
+        return {s[7] for line in symbols.splitlines()
+                if len(s := line.split()) >= 8 and s[4] == "GLOBAL" and s[6] != "UND"}
+
+    missing = exports(libdirs[0] / target.name) - exports(target)
+    if missing:
+        raise SystemExit(f"{target.name} is missing vendor exports: {sorted(missing)}")
+
+
 def build_hwcomposer():
     src = work / "hwcomposer/hwcomposer"
     includes = [
@@ -150,4 +208,5 @@ gbm_headers.mkdir()
 shutil.copyfile(os.getenv("GBM_HEADER", "/usr/include/gbm.h"), gbm_headers / "gbm.h")
 for abi, lib in [("i686", "lib"), ("x86_64", "lib64")]:
     build_minigbm(abi, lib, gbm_headers)
+build_gralloc(gbm_headers)
 build_hwcomposer()

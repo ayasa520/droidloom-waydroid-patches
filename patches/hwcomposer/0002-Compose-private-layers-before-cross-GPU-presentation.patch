@@ -1,0 +1,22 @@
+diff --git a/hwcomposer/hwcomposer.cpp b/hwcomposer/hwcomposer.cpp
+index 123834a..ca34cdc 100644
+--- a/hwcomposer/hwcomposer.cpp
++++ b/hwcomposer/hwcomposer.cpp
+@@ -819,6 +819,17 @@ static int hwc_open(const struct hw_module_t* module, const char* name,
+     bool explicit_subsurfaces = property_get("persist.waydroid.use_subsurface", property, "") > 0;
+     pdev->hybrid_composition = !explicit_subsurfaces && !pdev->multi_windows &&
+                                hybrid_composition(*pdev->display, gralloc);
++    // Only the single-window, automatic linear fallback can keep private
++    // layers on the rendering GPU. Display and cursor buffers stay linear.
++    // Publish the choice before SurfaceFlinger allocates its client targets.
++    const bool private_layers = pdev->hybrid_composition &&
++                                property_get_string("ro.hardware.vulkan", "") == "droidloom";
++    if (property_set("waydroid.private_gpu_layers", private_layers ? "1" : "0") == 0 &&
++        private_layers) {
++        // SurfaceFlinger submits one client target. Reuse its Wayland buffers
++        // even when application layer geometry changes during an animation.
++        pdev->hybrid_composition = false;
++    }
+     pdev->should_compose = property_get_bool("persist.waydroid.use_subsurface", false) ||
+                            pdev->multi_windows || pdev->hybrid_composition;
+     if (pdev->should_compose && !pdev->display->subcompositor) {

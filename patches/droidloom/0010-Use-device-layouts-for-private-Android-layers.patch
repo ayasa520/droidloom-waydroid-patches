@@ -1,0 +1,93 @@
+diff --git a/android/gpu/droidloom-vulkan/src/rt.rs b/android/gpu/droidloom-vulkan/src/rt.rs
+index 435a210..896ed7a 100644
+--- a/android/gpu/droidloom-vulkan/src/rt.rs
++++ b/android/gpu/droidloom-vulkan/src/rt.rs
+@@ -202,7 +202,16 @@ fn connect() -> Result<Connection, String> {
+     }
+     let stream = stream.ok_or(last_error)?;
+     let socket = OwnedFd::from(stream);
+-    let hello = Hello { magic: MAGIC, protocol: PROTOCOL, android: u64::from(cfg!(target_os = "android")) };
++    #[cfg(target_os = "android")]
++    let private_layers = system_property(c"waydroid.private_gpu_layers").as_deref() == Some("1");
++    #[cfg(not(target_os = "android"))]
++    let private_layers = false;
++    let hello = Hello {
++        magic: MAGIC,
++        protocol: PROTOCOL,
++        android: u64::from(cfg!(target_os = "android")),
++        private_layers: u64::from(private_layers),
++    };
+     // SAFETY: `Hello` is plain data.
+     let bytes = unsafe { core::slice::from_raw_parts((&raw const hello).cast::<u8>(), size_of::<Hello>()) };
+     sys::send(socket.as_fd(), bytes, None).map_err(|error| error.to_string())?;
+diff --git a/graphics/droidloom-gpu-protocol/src/layout.rs b/graphics/droidloom-gpu-protocol/src/layout.rs
+index 0047fe9..843a86d 100644
+--- a/graphics/droidloom-gpu-protocol/src/layout.rs
++++ b/graphics/droidloom-gpu-protocol/src/layout.rs
+@@ -88,6 +88,8 @@ pub struct Hello {
+     /// Nonzero for Android's loader, which owns presentation and wants the
+     /// device's swapchain support as `VK_ANDROID_native_buffer`.
+     pub android: u64,
++    /// SurfaceFlinger composites private layers into a linear display target.
++    pub private_layers: u64,
+ }
+ 
+ /// The host's answer, sent with the region's memfd.
+diff --git a/runtime/droidloom-gpu-server/src/layouts.rs b/runtime/droidloom-gpu-server/src/layouts.rs
+index 561ae0e..b62fb27 100644
+--- a/runtime/droidloom-gpu-server/src/layouts.rs
++++ b/runtime/droidloom-gpu-server/src/layouts.rs
+@@ -160,6 +160,12 @@ fn offered(imported: Option<&[(u32, u64)]>, format: VkFormat, modifier: u64) ->
+     modifier == LINEAR || (!formats.is_empty() && formats.iter().all(|&format| imported.contains(&(format, modifier))))
+ }
+ 
++/// Waydroid's mixed-GPU client target must be importable as linear RGBA.
++pub fn linear_rgba(formats: &[(u32, u64)]) -> bool {
++    let rgba = fourcc(b"AB24");
++    formats.contains(&(rgba, LINEAR)) && !formats.iter().any(|&(format, modifier)| format == rgba && modifier >> 56 == 0x03)
++}
++
+ /// How many of the GPU's own modifiers Android sees for RGBA buffers, for
+ /// the start-up line.
+ pub unsafe fn count(query: PFN_vkGetPhysicalDeviceFormatProperties2, physical: usize, imported: Option<&[(u32, u64)]>) -> u32 {
+diff --git a/runtime/droidloom-gpu-server/src/main.rs b/runtime/droidloom-gpu-server/src/main.rs
+index 137e678..ae31b8e 100644
+--- a/runtime/droidloom-gpu-server/src/main.rs
++++ b/runtime/droidloom-gpu-server/src/main.rs
+@@ -150,7 +150,14 @@ fn serve(socket: OwnedFd, gpu: &str, render_node: &str, host_memory: Vec<probe::
+     let drm = Drm::open(&node).unwrap_or_else(|error| rt::fail(&format!("open {render_node}: {error}")));
+     let gipa = load_vulkan();
+     watch(socket.as_raw_fd(), client);
+-    rt::Server::new(shm, socket, drm, gipa, gpu.into(), host_memory, imported, hello.android != 0).run()
++    // The Android allocator constrains every buffer that reaches Wayland.
++    // Internal images can use the GPU's own modifiers. Keep the conservative
++    // path on missing compositor feedback and for ordinary sessions.
++    let private_layers = hello.android == 1 && hello.private_layers == 1 && imported.as_deref().is_some_and(layouts::linear_rgba);
++    let imported = if private_layers { None } else { imported };
++    let mut server = rt::Server::new(shm, socket, drm, gipa, gpu.into(), host_memory, imported, hello.android != 0);
++    server.private_layers = private_layers;
++    server.run()
+ }
+ 
+ /// The host's Vulkan loader.
+diff --git a/runtime/droidloom-gpu-server/src/rt.rs b/runtime/droidloom-gpu-server/src/rt.rs
+index aea2149..e200c52 100644
+--- a/runtime/droidloom-gpu-server/src/rt.rs
++++ b/runtime/droidloom-gpu-server/src/rt.rs
+@@ -96,6 +96,8 @@ pub struct Server {
+     pub gpu: String,
+     /// The client is Android's loader; see `Hello::android`.
+     pub android: bool,
++    /// Only the mixed-GPU single-window path keeps private layers in VRAM.
++    pub private_layers: bool,
+     /// Keep the D24 depth ANGLE's passes discard and Genshin later samples.
+     pub preserve_genshin_depth: bool,
+     /// Gralloc buffers imported at image creation, freed with their image.
+@@ -172,6 +174,7 @@ impl Server {
+             imported,
+             gpu,
+             android,
++            private_layers: false,
+             preserve_genshin_depth: false,
+             image_memory: HashMap::new(),
+             semaphore_timelines: HashMap::new(),

@@ -1,0 +1,42 @@
+diff --git a/cros_gralloc/cros_gralloc_driver.cc b/cros_gralloc/cros_gralloc_driver.cc
+index 78dfcae..30b016f 100644
+--- a/cros_gralloc/cros_gralloc_driver.cc
++++ b/cros_gralloc/cros_gralloc_driver.cc
+@@ -7,6 +7,7 @@
+ #include "cros_gralloc_driver.h"
+ 
+ #include <cstdlib>
++#include <cutils/properties.h>
+ #include <fcntl.h>
+ #include <hardware/gralloc.h>
+ #include <sys/mman.h>
+@@ -248,8 +249,14 @@ int32_t cros_gralloc_driver::allocate(const struct cros_gralloc_buffer_descripto
+ 		return -EINVAL;
+ 	}
+ 
++	// Usage conversion drops HW_FB and CURSOR. Only the client target and
++	// cursor are presented to Wayland when SurfaceFlinger combines the layers.
++	const bool linear_target =
++	    (descriptor->droid_usage & (GRALLOC_USAGE_HW_FB | GRALLOC_USAGE_CURSOR)) &&
++	    property_get_bool("waydroid.private_gpu_layers", false);
++
+ 	bo = drv_bo_create(drv_.get(), descriptor->width, descriptor->height, resolved_format,
+-			   resolved_use_flags);
++			   linear_target ? (resolved_use_flags | BO_USE_LINEAR) : resolved_use_flags);
+ 	if (!bo) {
+ 		ALOGE("Failed to create bo.");
+ 		return -errno;
+diff --git a/gbm_mesa_driver/gbm_mesa_internals.cpp b/gbm_mesa_driver/gbm_mesa_internals.cpp
+index 9b3bf48..b9d31e1 100644
+--- a/gbm_mesa_driver/gbm_mesa_internals.cpp
++++ b/gbm_mesa_driver/gbm_mesa_internals.cpp
+@@ -325,7 +325,8 @@ int gbm_mesa_bo_create(struct bo *bo, uint32_t width, uint32_t height, uint32_t
+ 		.width = width,
+ 		.height = height,
+ 		.drm_format = wr->get_gbm_format(format) ? format : 0,
+-		.force_linear = (use_flags & BO_USE_SW_MASK) != 0,
++		.force_linear = (use_flags & BO_USE_SW_MASK) != 0 ||
++				((use_flags & BO_USE_LINEAR) && property_get_bool("waydroid.private_gpu_layers", false)),
+ 		.needs_map_stride = (use_flags & BO_USE_SW_MASK) != 0,
+ 		.use_scanout = (use_flags & BO_USE_SCANOUT) != 0,
+ 	};

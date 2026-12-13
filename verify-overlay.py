@@ -15,6 +15,7 @@ expected = {
     service,
     "lib/libgbm_mesa_wrapper.so",
     "lib64/libgbm_mesa_wrapper.so",
+    "lib64/libminigbm_gralloc_gbm_mesa.so",
     "lib64/hw/hwcomposer.waydroid.so",
     "lib64/hw/vulkan.droidloom.so",
     "lib64/egl/libEGL_angle.so",
